@@ -125,3 +125,30 @@ test.each(["observe", "collision"])("initial manifest publication is atomic and 
   ]);
   expect({ code, out, err }).toEqual({ code: 0, out: "", err: "" });
 });
+
+
+test("action receipts must describe an ordered prefix through the durable cursor", async () => {
+  const root = fixture();
+  const log = new OperationLog(root);
+  await withOperationLease(root, async () => {
+    const original = log.begin("uninstall");
+    const first = join(root, "first");
+    const second = join(root, "second");
+    const plan = {
+      recordId: "fixture",
+      tool: "fixture",
+      actions: [first, second].map((path) => ({ action: "skip" as const, path, reason: "absent" as const })),
+      confidence: "observed" as const,
+      requiresSudo: false,
+      incomplete: false,
+    };
+    const operation = log.checkpoint(original, { stage: "applying", application: { plan, outcomes: [], nextAction: 0 } });
+    expect(() => log.checkpoint(operation, {
+      application: { plan, outcomes: [], nextAction: 1 },
+    })).toThrow("invalid durable operation");
+    expect(() => log.checkpoint(operation, {
+      application: { plan, outcomes: [{ path: second, outcome: "skipped", reason: "absent" }], nextAction: 1 },
+    })).toThrow("invalid durable operation");
+    expect(log.get(operation.id)?.application).toEqual(operation.application);
+  });
+});

@@ -19,6 +19,12 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
     const records = await storage.loadRecords();
     const application = operation.stage === "applying" ? operation.application : undefined;
     if (!application) {
+      if (operation.stage === "prepared") {
+        return storage.operations.checkpoint(operation, {
+          stage: "partial",
+          reason: "interrupted before execution intent was published",
+        });
+      }
       const checkpoint = operation.checkpoint;
       if (!checkpoint)
         return storage.operations.checkpoint(operation, {
@@ -141,17 +147,15 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
     const alreadyReduced = reduceRecordForRetry(prior, result);
     if (current && current.revision !== prior.revision && payload(current) !== payload(alreadyReduced))
       throw new RecordRevisionError(prior.id);
-    const pending = application.plan.actions.filter(
-      (action) => !application.outcomes.some((outcome) => outcome.path === action.path),
-    );
+    const pending = application.plan.actions.slice(application.nextAction);
     const shared = cleanupClaimChecker(records, prior, storage.homeDir);
     if (pending.some((action) => shared(action.path)))
       throw new Error("recovery scope overlaps another record's current claim");
     if (!current && pending.some((action) => action.action === "remove" || action.action === "restore"))
       throw new RecordRevisionError(prior.id);
 
-    for (const [index, action] of application.plan.actions.entries()) {
-      if (operation.application!.outcomes.some((outcome) => outcome.path === action.path)) continue;
+    for (const [offset, action] of pending.entries()) {
+      const index = application.nextAction + offset;
       let outcome: ApplianceOutcome;
       if (action.action === "skip") outcome = { path: action.path, outcome: "skipped", reason: action.reason };
       else if (action.action === "conflict" || action.action === "detected")

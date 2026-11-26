@@ -429,7 +429,8 @@ function validApplication(application: NonNullable<DurableOperation["application
     !Array.isArray(application.outcomes) ||
     !Number.isSafeInteger(application.nextAction) ||
     application.nextAction < 0 ||
-    application.nextAction > application.plan.actions.length
+    application.nextAction > application.plan.actions.length ||
+    application.outcomes.length !== application.nextAction
   )
     return false;
   const actions = application.plan.actions;
@@ -457,9 +458,9 @@ function validApplication(application: NonNullable<DurableOperation["application
     return false;
   if (
     !application.outcomes.every(
-      (outcome) =>
+      (outcome, index) =>
         outcome &&
-        actions.some((action) => action.path === outcome.path) &&
+        actions[index]?.path === outcome.path &&
         ["removed", "restored", "skipped", "detected", "conflict", "failed"].includes(outcome.outcome),
     )
   )
