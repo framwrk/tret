@@ -38,7 +38,11 @@ else
 fi
 
 VERSION="$(git describe --tags --always 2>/dev/null || echo dev)"
-DIST="dist"
+if [ -n "${TRET_RELEASE_TAG:-}" ]; then
+  bash scripts/validate-release.sh "$TRET_RELEASE_TAG"
+  VERSION="$TRET_RELEASE_TAG"
+fi
+DIST="${TRET_DIST_DIR:-dist}"
 STAGE_ROOT="$(mktemp -d)"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 

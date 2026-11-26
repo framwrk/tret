@@ -145,20 +145,33 @@ export async function readLine(): Promise<string> {
   return text;
 }
 
-/** Fetches the full script at the URL, or undefined when it does not serve a raw script. */
+const MAX_INSTALLER_BYTES = 4 * 1024 * 1024;
+
 export async function fetchScript(url: string): Promise<string | undefined> {
-  let response: Response;
   try {
-    response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    const reader = response.body?.getReader();
+    try {
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!response.ok || contentType.startsWith("text/html") || !reader ||
+        Number(response.headers.get("content-length")) > MAX_INSTALLER_BYTES) return undefined;
+
+      const decoder = new TextDecoder();
+      let size = 0;
+      let text = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_INSTALLER_BYTES) return undefined;
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+      return text.startsWith("<") || text.includes("\0") ? undefined : text;
+    } finally {
+      if (reader) await reader.cancel().catch(() => {});
+    }
   } catch {
     return undefined;
   }
-
-  const contentType = response.headers.get("content-type") ?? "";
-  if (!response.ok || contentType.startsWith("text/html")) {
-    return undefined;
-  }
-
-  const text = await response.text();
-  return text.startsWith("<") || text.includes("\0") ? undefined : text;
 }

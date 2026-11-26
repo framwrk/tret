@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { extractUrl } from "./utilities";
+import { extractUrl, fetchScript } from "./utilities";
 
 describe("extractUrl", () => {
   test("reads the URL from a pasted curl command", () => {
@@ -18,4 +18,27 @@ describe("extractUrl", () => {
     expect(extractUrl("curl | bash")).toBeUndefined();
     expect(extractUrl("")).toBeUndefined();
   });
+});
+
+test("installer fetch counts streamed bytes even without a Content-Length", async () => {
+  const chunk = new Uint8Array(1024 * 1024).fill(65);
+  let count = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch: (request) => new URL(request.url).pathname === "/small"
+      ? new Response("#!/bin/sh\nexit 0\n")
+      : new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (count++ === 5) controller.close();
+            else controller.enqueue(chunk);
+          },
+        })),
+  });
+  try {
+    const root = `http://127.0.0.1:${server.port}`;
+    expect(await fetchScript(root + "/small")).toBe("#!/bin/sh\nexit 0\n");
+    expect(await fetchScript(root + "/large")).toBeUndefined();
+  } finally {
+    server.stop(true);
+  }
 });
