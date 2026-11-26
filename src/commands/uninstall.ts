@@ -65,7 +65,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
   const retained = plan.retained!;
   const coverageGaps = plan.coverageGaps ?? [];
   const coverageIncomplete = !approvedOnly && (coverageGaps.length > 0 || retained.length > 0);
-  const report = { scope, retained, coverageGaps };
+  const report = { scope, retained, coverageGaps, ...(plan.manualChecks?.length ? { manualChecks: plan.manualChecks } : {}) };
   if (approvedOnly && plan.actions.length === 0 && (fullPlan.actions.length > 0 || retained.length > 0)) fail("uninstall-unapproved", "no current candidate has a cleanup approval; use tret approve <tool> <path> --remove or --restore", EXIT_BLOCKED);
 
   if (dryRun) {
@@ -191,7 +191,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
       process.exit(EXIT_ERROR);
     }
     if (plan.requiresSudo) {
-      log("\tsome entries are root-owned; re-run with sudo to remove them");
+      log("\tsome entries are root-owned; ask an administrator to reconcile them");
     }
     fail("uninstall-incomplete", "some paths were not removed and stay tracked; run tret uninstall again to retry");
   }
@@ -226,6 +226,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
     if (coverageIncomplete) process.exit(EXIT_ERROR);
     return;
   }
+  for (const entry of plan.manualChecks ?? []) log(`\tmanually verify ${entry.path} (${entry.reason})`);
   for (const gap of coverageGaps) log(`\tcapture gap: ${gap}`);
   if (coverageIncomplete) fail("uninstall-coverage", `${coverageReason}. Inspect the receipt with tret recover ${operation.id}`);
   log(`completed ${scope} cleanup for ${name}`);
@@ -235,6 +236,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
 /** Prints the same actions the real run will apply, with no side effects. */
 function printDryRun(name: string, plan: Awaited<ReturnType<VerifiedUninstallPlanner["plan"]>>): void {
   const lines = formatUninstallPlan(plan, "dry-run");
+  for (const entry of plan.manualChecks ?? []) log(`\tmanually verify ${entry.path} (${entry.reason})`);
   for (const gap of plan.coverageGaps ?? []) log(`\tcapture gap: ${gap}`);
   if (lines.length === 0 && !plan.retained?.length) {
     log(`nothing tracked to remove for ${name}`);
@@ -247,7 +249,7 @@ function printDryRun(name: string, plan: Awaited<ReturnType<VerifiedUninstallPla
   for (const entry of plan.retained ?? []) log(`\tretain ${entry.path} (${entry.reason})`);
 
   if (plan.requiresSudo) {
-    log("\tnote: some entries are root-owned; re-run with sudo to remove them");
+    log("\tnote: some entries are root-owned; ask an administrator to reconcile them");
   }
 }
 

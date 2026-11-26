@@ -71,6 +71,7 @@ export type InspectReport = {
   deleted: InspectChanged[];
   actions: InspectAction[];
   coverageGaps: string[];
+  manualChecks?: import("../lib/system-scope").ManualCleanup[];
   retained?: { path: string; reason: string }[];
   evidence: RecordV3["evidence"];
   requiresSudo: boolean;
@@ -185,6 +186,7 @@ export async function buildInspectReport(
     deleted,
     actions,
     coverageGaps: plan.coverageGaps ?? [],
+    ...(plan.manualChecks?.length ? { manualChecks: plan.manualChecks } : {}),
     ...(plan.retained?.length ? { retained: plan.retained } : {}),
     evidence: target.record.evidence,
     requiresSudo: plan.requiresSudo,
@@ -273,7 +275,8 @@ export function formatInspect(report: InspectReport): string[] {
   } else {
     for (const line of formatPlanLines(report)) lines.push(`\t${line}`);
   }
-  if (report.requiresSudo) lines.push("\tsome entries are root-owned; removing them needs sudo");
+  if (report.requiresSudo) lines.push("\tsome entries require an administrator to reconcile");
+  for (const entry of report.manualChecks ?? []) lines.push(`\tmanually verify ${entry.path} (${entry.reason})`);
   for (const conflict of report.delegated.conflicts) lines.push(`\tdelegated-removal conflict: ${conflict}`);
 
   return lines;

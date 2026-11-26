@@ -4,6 +4,7 @@ import { findDelegatedRemovalConflicts, formatDelegatedRemovalConflict } from ".
 import type { RecordV3 } from "../types";
 import type { Storage } from "./storage";
 import { VerifiedUninstallPlanner } from "./uninstall-planner";
+import { manualCleanupChecks } from "./system-scope";
 import { unverifiedShellEdits } from "./shellconfig";
 
 export type CleanupPlanOptions = {
@@ -80,9 +81,16 @@ export async function buildCleanupPlan(record: RecordV3, records: RecordV3[], op
     }
     if (segment.normalization?.omitted) coverageGaps.add("some normalization diagnostics were omitted");
   }
+  const manualChecks = manualCleanupChecks(
+    [...record.owned, ...record.mutated, ...record.deleted].map(({ path }) => path),
+    home, record.privilege === "root",
+  );
+  if (manualChecks.some(({ reason }) => reason === "service-state-unknown"))
+    coverageGaps.add("service definitions were observed; active service state requires manual verification");
   const plan: UninstallPlan = {
     coverageGaps: [...coverageGaps],
     ...fullPlan,
+    ...(manualChecks.length ? { manualChecks } : {}),
     actions,
     retained,
     scope: options.approvedOnly ? "approved-effects" : "recorded-effects",

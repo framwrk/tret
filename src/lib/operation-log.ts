@@ -525,6 +525,7 @@ export function operationSummary(operation: DurableOperation) {
     })),
     retainedPaths: operation.retainedPaths ?? [],
     scope: operation.application?.plan.scope,
+    manualChecks: operation.application?.plan.manualChecks ?? [],
     coverageGaps: operation.application?.plan.coverageGaps ?? [],
     outcomes: operation.application?.outcomes ?? [],
     retained: operation.application?.plan.retained ?? [],

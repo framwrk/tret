@@ -625,7 +625,7 @@ describe("formatInspect", () => {
     expect(fromPlan).toEqual([
       "\tblocked: unverified scope requires manual reconciliation",
       "\tno cleanup actions will be applied",
-      "\tsome entries are root-owned; removing them needs sudo",
+      "\tsome entries require an administrator to reconcile",
       "\tdelegated-removal conflict: conflict: delegated removal of /x overlaps /x/y, claimed by other",
     ]);
   });
