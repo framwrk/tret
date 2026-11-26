@@ -4,6 +4,7 @@ import { findDelegatedRemovalConflicts, formatDelegatedRemovalConflict } from ".
 import type { RecordV3 } from "../types";
 import type { Storage } from "./storage";
 import { VerifiedUninstallPlanner } from "./uninstall-planner";
+import { dirname } from "node:path";
 import { manualCleanupChecks } from "./system-scope";
 import { unverifiedShellEdits } from "./shellconfig";
 
@@ -31,11 +32,26 @@ export async function buildCleanupPlan(record: RecordV3, records: RecordV3[], op
   const scoped = { ...target.record };
   const runtimeRetained = [];
   if (!options.approvedOnly && options.retainRuntime !== false) {
+    const containers = new Set<string>();
     for (const section of ["owned", "mutated", "deleted"] as const) {
-      for (const entry of scoped[section])
-        if (runtime.has(entry.path)) runtimeRetained.push({ path: entry.path, reason: "runtime-observation" });
+      for (const { path } of scoped[section])
+        if (runtime.has(path)) runtimeRetained.push({ path, reason: "runtime-observation" });
     }
-    scoped.owned = scoped.owned.filter((entry) => !runtime.has(entry.path));
+    for (const { path } of runtimeRetained) {
+      let parent = dirname(path);
+      while (!containers.has(parent)) {
+        containers.add(parent);
+        const next = dirname(parent);
+        if (next === parent) break;
+        parent = next;
+      }
+    }
+    scoped.owned = scoped.owned.filter((entry) => {
+      if (runtime.has(entry.path)) return false;
+      if (entry.kind !== "directory" || !containers.has(entry.path)) return true;
+      runtimeRetained.push({ path: entry.path, reason: "runtime-container" });
+      return false;
+    });
     scoped.mutated = scoped.mutated.filter((entry) => !runtime.has(entry.path));
     scoped.deleted = scoped.deleted.filter((entry) => !runtime.has(entry.path));
   }

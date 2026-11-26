@@ -182,6 +182,8 @@ prior modes and whether the effect became a new candidate or was skipped.
 These window facts do not replace the install's original fingerprints,
 before-images or cleanup decisions. Runtime documents remain observations;
 running `trace --yes` grants no cleanup approval.
+Default uninstall also retains recorded parent directories that contain runtime
+observations and lists their exact paths in the cleanup receipt.
 
 The report retains at most 32 entries and 64 KiB, with exact paths/link text up to
 4096 UTF-8 bytes each. Invalid or over-limit entries are counted as omitted,
