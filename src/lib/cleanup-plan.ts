@@ -10,6 +10,7 @@ export type CleanupPlanOptions = {
   home?: string;
   force?: boolean;
   approvedOnly?: boolean;
+  retainRuntime?: boolean;
   getBlob?: Storage["getBlob"];
   planner?: UninstallPlanner;
 };
@@ -22,8 +23,23 @@ export async function buildCleanupPlan(record: RecordV3, records: RecordV3[], op
     formatDelegatedRemovalConflict,
   );
   const blocked = delegatedRemovalBlocks(target);
-  const blockedShell = unverifiedShellEdits(target.record, undefined, home);
-  const fullPlan = await (options.planner ?? new VerifiedUninstallPlanner()).plan(target.record, {
+  const runtime = new Set(record.evidence?.filter((entry) => entry.origin === "trace").map((entry) => entry.path));
+  for (const segment of record.capture.segments)
+    for (const entry of segment.observations?.entries ?? [])
+      if (entry.disposition === "new-candidate") runtime.add(entry.path);
+  const scoped = { ...target.record };
+  const runtimeRetained = [];
+  if (!options.approvedOnly && options.retainRuntime !== false) {
+    for (const section of ["owned", "mutated", "deleted"] as const) {
+      for (const entry of scoped[section])
+        if (runtime.has(entry.path)) runtimeRetained.push({ path: entry.path, reason: "runtime-observation" });
+    }
+    scoped.owned = scoped.owned.filter((entry) => !runtime.has(entry.path));
+    scoped.mutated = scoped.mutated.filter((entry) => !runtime.has(entry.path));
+    scoped.deleted = scoped.deleted.filter((entry) => !runtime.has(entry.path));
+  }
+  const blockedShell = unverifiedShellEdits(scoped, undefined, home);
+  const fullPlan = await (options.planner ?? new VerifiedUninstallPlanner()).plan(scoped, {
     otherRecords: records,
     home,
     force: options.force,
@@ -39,7 +55,7 @@ export async function buildCleanupPlan(record: RecordV3, records: RecordV3[], op
           path: action.path,
           reason: action.action === "conflict" || action.action === "skip" ? action.reason : "outside-approved-scope",
         }))
-    : [];
+    : runtimeRetained;
   if (options.approvedOnly)
     for (const path of delegatedScopes(target, home)) retained.push({ path, reason: "unverified-managed-scope" });
   const globallyBlocked = !options.approvedOnly && (conflicts.length > 0 || blocked.length > 0 || blockedShell.length > 0);

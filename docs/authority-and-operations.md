@@ -98,6 +98,13 @@ was verified complete. Use `--approved-only` to explicitly select approved
 actions. Its receipt names retained paths and unknown coverage, and makes no
 claim about machine-wide or historical reversal.
 
+Default uninstall retains candidates first observed while tracing the running
+tool and reports their exact paths. The record stays available for a later
+explicit `--approved-only` cleanup if the user approves those individual actions.
+A tracked replacement still preflights the entire old record before proceeding.
+Shell-profile recognition also checks resolved names, so a profile alias
+cannot hide an unsupported edit.
+
 ## Supported scope and remaining limits
 
 `approve <tool> <path> --remove|--restore` approves one exact current object.

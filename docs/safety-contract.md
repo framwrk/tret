@@ -242,12 +242,9 @@ provenance. `inspect` marks the plan incomplete and lists `shell.blocked`, inclu
 missing profiles and configured direct snippet paths. Recognizing a profile path
 only authorizes refusal, never a write.
 
-Matching uses normalized recorded spellings and the declared platform table; it
-does not resolve symlink aliases. Equivalent target spellings, symlinked homes or
-profiles, and undeclared locations such as Linux `/etc/profile` or Darwin
-`~/.zshrc.d` can miss this shell-specific guard. They still require explicit
-per-effect cleanup approval. Broader identity-aware shell scope reporting remains
-open work; operation receipts retain unresolved recorded effects.
+Matching checks recorded spellings and resolves aliases of declared profiles
+and snippet directories. Undeclared profiles still require explicit per-effect
+cleanup approval. Operation receipts retain unresolved recorded effects.
 Because backups default to off, an install that edits a declared profile will
 usually remain blocked until manual reconciliation and an explicit tracking
 discard. Repeating the installer or adding `--force` does not resolve that state.

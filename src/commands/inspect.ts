@@ -71,6 +71,7 @@ export type InspectReport = {
   deleted: InspectChanged[];
   actions: InspectAction[];
   coverageGaps: string[];
+  retained?: { path: string; reason: string }[];
   evidence: RecordV3["evidence"];
   requiresSudo: boolean;
   incomplete: boolean;
@@ -184,6 +185,7 @@ export async function buildInspectReport(
     deleted,
     actions,
     coverageGaps: plan.coverageGaps ?? [],
+    ...(plan.retained?.length ? { retained: plan.retained } : {}),
     evidence: target.record.evidence,
     requiresSudo: plan.requiresSudo,
     incomplete: plan.incomplete || conflicts.length > 0 || blocked.length > 0 || blockedShell.length > 0,
@@ -257,6 +259,7 @@ export function formatInspect(report: InspectReport): string[] {
   }
 
   lines.push("what uninstall would do");
+  for (const entry of report.retained ?? []) lines.push(`\tretain ${entry.path} (${entry.reason})`);
   for (const gap of report.coverageGaps) lines.push(`\tcapture gap: ${gap}`);
   if (report.shell.blocked.length > 0) {
     for (const path of report.shell.blocked) lines.push(`\tblocked shell edit: ${path} (no supported edit provenance or before-image; manual reconciliation required)`);

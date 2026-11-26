@@ -168,6 +168,7 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
             home: storage.homeDir,
             force: application.plan.force,
             approvedOnly: application.plan.scope === "approved-effects",
+            retainRuntime: operation.kind !== "replace",
             getBlob: (blob) => storage.getBlob(blob),
           });
           if (!fresh.actions.some((candidate) => candidate.path === action.path && candidate.action === action.action))
@@ -215,7 +216,7 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
         await storage.saveRecord(reduced);
       }
     } else if (current) await storage.removeRecord(current.id, current.revision);
-    const coverageIncomplete = application.plan.scope === "recorded-effects" && !!application.plan.coverageGaps?.length;
+    const coverageIncomplete = application.plan.scope === "recorded-effects" && (!!application.plan.coverageGaps?.length || !!application.plan.retained?.length);
     return storage.operations.checkpoint(operation, {
       stage: operation.kind === "replace" || coverageIncomplete ? "partial" : "completed",
       checkpoint: reduced,
@@ -223,7 +224,7 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
         operation.kind === "replace"
           ? "previous cleanup reconciled; replacement installer was not rerun"
           : coverageIncomplete
-            ? "tracked actions reconciled; capture gaps leave the requested scope unresolved"
+            ? "tracked actions reconciled; retained effects or capture gaps leave the requested scope unresolved"
             : "requested cleanup scope reconciled without repeating completed actions",
     });
   }, true);

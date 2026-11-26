@@ -64,7 +64,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
   const scope = plan.scope!;
   const retained = plan.retained!;
   const coverageGaps = plan.coverageGaps ?? [];
-  const coverageIncomplete = !approvedOnly && coverageGaps.length > 0;
+  const coverageIncomplete = !approvedOnly && (coverageGaps.length > 0 || retained.length > 0);
   const report = { scope, retained, coverageGaps };
   if (approvedOnly && plan.actions.length === 0 && (fullPlan.actions.length > 0 || retained.length > 0)) fail("uninstall-unapproved", "no current candidate has a cleanup approval; use tret approve <tool> <path> --remove or --restore", EXIT_BLOCKED);
 
@@ -199,7 +199,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
   const remaining = reduceRecordForRetry(receiptRecord, result);
   if (remaining.owned.length + remaining.mutated.length + remaining.deleted.length > 0 || retained.length > 0) await storage.saveRecord(remaining);
   else await storage.removeRecord(record.id, record.revision);
-  const coverageReason = "tracked actions completed; capture gaps leave the requested scope unresolved";
+  const coverageReason = "tracked actions completed; retained effects or capture gaps leave the requested scope unresolved";
   storage.operations.checkpoint(operation, {
     stage: coverageIncomplete ? "partial" : "completed",
     checkpoint: remaining,
@@ -236,7 +236,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
 function printDryRun(name: string, plan: Awaited<ReturnType<VerifiedUninstallPlanner["plan"]>>): void {
   const lines = formatUninstallPlan(plan, "dry-run");
   for (const gap of plan.coverageGaps ?? []) log(`\tcapture gap: ${gap}`);
-  if (lines.length === 0) {
+  if (lines.length === 0 && !plan.retained?.length) {
     log(`nothing tracked to remove for ${name}`);
     return;
   }

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { RecordV3 } from "../types";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -131,3 +131,40 @@ for (const kind of ["marked", "owned"] as const) {
     });
   }
 }
+
+test("a configured shell-profile symlink also guards its observed target", async () => {
+  const target = fixture("marked");
+  const actual = join(target.home, "profile-data");
+  rmSync(target.profile);
+  writeFileSync(actual, target.content);
+  symlinkSync(actual, target.profile);
+  const data = JSON.parse(target.records) as { version: 3; records: RecordV3[] };
+  data.records[0]!.mutated[0]!.path = actual;
+  writeFileSync(join(target.home, ".tret/records.json"), JSON.stringify(data));
+  const result = await run(["uninstall", "fixture", "--yes", "--json"], target);
+  expect(JSON.parse(result.stdout).error.code).toBe("uninstall-shell-unverified");
+  expect(readFileSync(actual, "utf8")).toBe(target.content);
+});
+
+test("a verified shell restore leaves later user edits intact and restores exact CRLF bytes on retry", async () => {
+  const target = fixture("marked");
+  const prior = "# pre-existing comment\r\nalias fixture='printf old'\r\n";
+  const installed = prior + "# installer added this block\r\n";
+  const current = installed + "# later user edit\r\n";
+  const hash = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+  const before = hash(prior);
+  mkdirSync(join(target.home, ".tret/objects"));
+  writeFileSync(join(target.home, ".tret/objects", before), prior);
+  writeFileSync(target.profile, installed);
+  const data = JSON.parse(target.records) as { version: 3; records: RecordV3[] };
+  data.records[0]!.mutated = [{ path: target.profile, beforeBlob: before, beforeHash: before, installedHash: hash(installed), mode: 0o640 }];
+  writeFileSync(join(target.home, ".tret/records.json"), JSON.stringify(data));
+  expect((await run(["approve", "fixture", target.profile, "--restore", "--yes"], target)).code).toBe(0);
+  writeFileSync(target.profile, current);
+  expect((await run(["uninstall", "fixture", "--approved-only", "--yes", "--force"], target)).code).toBe(5);
+  expect(readFileSync(target.profile, "utf8")).toBe(current);
+  writeFileSync(target.profile, installed);
+  expect((await run(["approve", "fixture", target.profile, "--restore", "--yes"], target)).code).toBe(0);
+  expect((await run(["uninstall", "fixture", "--approved-only", "--yes"], target)).code).toBe(0);
+  expect(readFileSync(target.profile, "utf8")).toBe(prior);
+});

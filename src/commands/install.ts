@@ -747,7 +747,7 @@ async function removePrevious(
 ): Promise<void> {
   log(`reinstalling ${existing.name}: removing the previous install first`);
   const { target: delegated, plan, conflicts, blocked, blockedShell } = await buildCleanupPlan(existing, records, {
-    force: true, getBlob: (id) => storage.getBlob(id),
+    force: true, retainRuntime: false, getBlob: (id) => storage.getBlob(id),
   });
   const target = delegated.record;
   if (conflicts.length) fail("install-delegated-conflict", conflicts.join("\n\t"), EXIT_BLOCKED);

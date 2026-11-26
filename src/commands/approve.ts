@@ -80,6 +80,7 @@ export async function approve(
     else log(`revoked cleanup approval for ${record.name}: ${path}; target files were unchanged`);
     return;
   }
+  const priorEvidence = record.evidence?.find((entry) => entry.id === candidates[0]?.id);
   const scoped = recordTarget(record).record;
   if (![...scoped.owned, ...scoped.mutated, ...scoped.deleted].some((entry) => entry.path === path)) {
     fail(
@@ -196,6 +197,7 @@ export async function approve(
     entry.id === candidate.id
       ? {
           ...entry,
+          ...(priorEvidence?.origin === "trace" ? { origin: "trace" as const } : {}),
           authority: "user-approved" as const,
           approval: { action, approvedAt: new Date().toISOString(), current },
         }
