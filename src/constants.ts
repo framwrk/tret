@@ -168,7 +168,7 @@ export const SENSITIVE_BACKUP_DIR_NAMES = new Set([
   ".kube",
   ".password-store",
   ".ssh",
-  "Keychains",
+  "keychains",
 ]);
 
 /** File names whose bytes are never read into a before-image, at any depth. */
@@ -180,7 +180,7 @@ export const SENSITIVE_BACKUP_FILE_NAMES = new Set([".git-credentials", ".netrc"
  * tracked by the baseline; only its content is excluded from before-images.
  */
 export function isSensitiveBackupPath(path: string): boolean {
-  const segments = path.split("/").filter((segment) => segment.length > 0);
+  const segments = path.toLowerCase().split("/").filter((segment) => segment.length > 0);
   const name = segments[segments.length - 1];
   if (name !== undefined && SENSITIVE_BACKUP_FILE_NAMES.has(name)) return true;
   return segments.some((segment) => SENSITIVE_BACKUP_DIR_NAMES.has(segment));

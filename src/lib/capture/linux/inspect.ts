@@ -1,8 +1,7 @@
 import type { AbsolutePath, OwnedKind } from "../../../types";
 import { CaptureBudget, CaptureBudgetError } from "../budget";
 import { basename, dirname, join } from "node:path";
-import { hashBoundedContent, readBoundedContent } from "../content";
-import { isExcludedDirName, isSensitiveBackupPath } from "../../../constants";
+import { hashBoundedContent, privateCaptureRoot, readBackupContent } from "../content";
 import { linuxObservationExcluded, normalizeAbsolutePath } from "./paths";
 import { lstat, opendir, readlink } from "node:fs/promises";
 import type { BackupPolicy } from "../normalize";
@@ -10,6 +9,7 @@ import type { BlobId } from "../../storage";
 import type { CaptureBaselineEntry } from "../backend";
 import type { ContentReadOptions } from "../content";
 import { createHash } from "node:crypto";
+import { isExcludedDirName } from "../../../constants";
 import { nativeRealpath } from "../../native-filesystem";
 import { privateStateFilter } from "../self-state";
 import { scanPresence } from "../scan-coverage";
@@ -284,12 +284,12 @@ export async function captureBaseline(roots: AbsolutePath[], options: BaselineOp
   const backups = options.backups;
   const backup: BackupCapture | undefined =
     backups?.enabled === true
-      ? { sizeLimitBytes: backups.sizeLimitBytes, read: options.read ?? readBoundedContent, images: beforeImages, budget }
+      ? { sizeLimitBytes: backups.sizeLimitBytes, read: options.read, images: beforeImages, budget, privateState }
       : undefined;
 
   for (const root of [...new Set(roots)].sort((a, b) => b.length - a.length || a.localeCompare(b))) {
     if (visited.has(root)) continue;
-    if (excluded(root)) { baseline.exclude(root); continue; }
+    if (excluded(root) || privateCaptureRoot(root, privateState)) { baseline.exclude(root); continue; }
     budget.inspect(root);
     const info = await inspector.inspect(root, { hash: false });
     if (info.kind === "missing") { baseline.missing(root); continue; }
@@ -314,7 +314,8 @@ export async function captureBaseline(roots: AbsolutePath[], options: BaselineOp
 type BackupCapture = {
   budget: CaptureBudget;
   sizeLimitBytes: number;
-  read: (path: AbsolutePath, options?: ContentReadOptions) => Promise<Uint8Array | undefined>;
+  read?: (path: AbsolutePath, options?: ContentReadOptions) => Promise<Uint8Array | undefined>;
+  privateState: (path: string) => boolean;
   images: Map<BlobId, Uint8Array>;
 };
 
@@ -379,14 +380,13 @@ async function recordFile(path: AbsolutePath, info: NodeInfo, baseline: MemoryBa
   if (
     info.kind !== "file" ||
     info.size === undefined ||
-    info.size > backup.sizeLimitBytes ||
-    isSensitiveBackupPath(path)
+    info.size > backup.sizeLimitBytes
   ) {
     baseline.set(path, kindOf(info));
     return;
   }
   const used = backup.budget.used.backupBytes;
-  const bytes = await backup.read(path, { budget: backup.budget, maxBytes: Math.min(backup.sizeLimitBytes, backup.budget.limits.maxBlobBytes) });
+  const bytes = await readBackupContent(path, { budget: backup.budget, maxBytes: Math.min(backup.sizeLimitBytes, backup.budget.limits.maxBlobBytes) }, backup.privateState, backup.read);
   if (bytes === undefined || bytes.byteLength > backup.sizeLimitBytes) {
     baseline.set(path, "file");
     return;

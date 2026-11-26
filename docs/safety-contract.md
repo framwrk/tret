@@ -263,8 +263,9 @@ per-effect approval and recovery boundaries are described in
 
 Backups are opt-in and have a per-file limit. Both heuristic backends and Linux
 capture exclude the sensitive directory/file names declared in
-`src/constants.ts`, including `.ssh`, `.aws`, `.netrc`, and Keychains. Explicit
-observation roots do not override those content exclusions. Name-based exclusions
+`src/constants.ts`, including `.ssh`, `.aws`, `.netrc`, and Keychains. Backup checks match sensitive names case-insensitively in both the observed
+spelling and resolved parent path. Explicit observation roots still record
+permitted metadata. Private state is excluded through resolved root aliases. Name-based exclusions
 cannot identify every secret. Reads, streaming fingerprints, aggregate capture
 work and blob storage now have [numeric resource limits](capture-budgets.md).
 Over-budget, changing and unreadable content stays unavailable, with visible loss.

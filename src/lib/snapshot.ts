@@ -4,6 +4,7 @@ import { EXCLUDED_DIR_NAMES, EXCLUDED_DIR_NAME_PATTERN, EXCLUDED_PATHS } from ".
 import { lstatSync, opendirSync } from "node:fs";
 import { currentPlatform } from "./platform";
 import { newScanCoverage } from "./capture/scan-coverage";
+import { privateCaptureRoot } from "./capture/content";
 import { privateStateFilter } from "./capture/self-state";
 
 export function snapshot(roots?: AbsolutePath[], budget = new CaptureBudget()): Snapshot {
@@ -20,7 +21,7 @@ export function snapshot(roots?: AbsolutePath[], budget = new CaptureBudget()): 
     (a, b) => b.length - a.length || a.localeCompare(b),
   )) {
     budget.check();
-    if (privateState(root) || excluded.has(root)) {
+    if (privateCaptureRoot(root, privateState) || excluded.has(root)) {
       budget.inspect(root);
       entries.coverage.unknownPaths.add(root);
       continue;
