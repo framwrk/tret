@@ -50,12 +50,17 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
   name = record.name;
 
   runLogPhase("plan");
-  const { plan, fullPlan, conflicts, blocked, blockedShell } = await buildCleanupPlan(record, records, {
+  const { target, plan, fullPlan, conflicts, blocked, blockedShell } = await buildCleanupPlan(record, records, {
     force, approvedOnly, getBlob: (id) => storage.getBlob(id),
   });
   if (!approvedOnly && conflicts.length) fail("uninstall-delegated-conflict", conflicts.join("\n\t"), EXIT_BLOCKED);
   if (!approvedOnly && blocked.length) fail("uninstall-delegated-unverified", `${blocked.join("; ")}; ${name} is unchanged`, EXIT_BLOCKED);
   if (!approvedOnly && blockedShell.length) fail("uninstall-shell-unverified", `shell edits have no supported edit provenance or before-image: ${blockedShell.join(", ")}; manual reconciliation is required; ${name} is unchanged`, EXIT_BLOCKED);
+  const receiptRecord = {
+    ...record,
+    ...(target.managedBy ? { managedBy: target.managedBy } : {}),
+    ...(target.managedInstall ? { managedInstall: target.managedInstall } : {}),
+  };
   const scope = plan.scope!;
   const retained = plan.retained!;
   const coverageGaps = plan.coverageGaps ?? [];
@@ -96,7 +101,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
   if (plan.requiresSudo && process.getuid?.() !== 0) fail("uninstall-privilege", "the requested scope requires root privileges; no targets were changed", EXIT_BLOCKED);
 
   if (plan.actions.length === 0 && !coverageIncomplete) {
-    const emptyOperation = storage.operations.begin("uninstall", [record]);
+    const emptyOperation = storage.operations.begin("uninstall", [receiptRecord]);
     await storage.removeRecord(record.id, record.revision);
     storage.operations.checkpoint(emptyOperation, { stage: "completed", reason: "no recorded target actions; historical evidence retained" });
     await collectUnreferencedBlobs();
@@ -133,7 +138,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
 
   runLogPhase("apply");
   await storage.prepareCurrentFormat();
-  let operation = storage.operations.begin("uninstall", [record]);
+  let operation = storage.operations.begin("uninstall", [receiptRecord]);
   operation = storage.operations.checkpoint(operation, { stage: "applying", application: { plan, outcomes: [], nextAction: 0 } });
   const result = await applyUninstallPlan(plan, {
     storage,
@@ -165,7 +170,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
 
   const incomplete = result.incomplete;
   if (incomplete) {
-    const reduced = reduceRecordForRetry(record, result);
+    const reduced = reduceRecordForRetry(receiptRecord, result);
     await persistRetry(storage, reduced);
     storage.operations.checkpoint(operation, { stage: "partial", checkpoint: reduced });
     if (isJsonMode()) {
@@ -191,7 +196,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
     fail("uninstall-incomplete", "some paths were not removed and stay tracked; run tret uninstall again to retry");
   }
 
-  const remaining = reduceRecordForRetry(record, result);
+  const remaining = reduceRecordForRetry(receiptRecord, result);
   if (remaining.owned.length + remaining.mutated.length + remaining.deleted.length > 0 || retained.length > 0) await storage.saveRecord(remaining);
   else await storage.removeRecord(record.id, record.revision);
   const coverageReason = "tracked actions completed; capture gaps leave the requested scope unresolved";

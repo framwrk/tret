@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { RecordV3 } from "../types";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -134,3 +134,31 @@ for (const kind of ["package", "managed"] as const) {
     });
   }
 }
+
+test.each(["package", "managed"] as const)("aliases into a %s payload cannot be approved", async (kind) => {
+  const target = fixture(kind);
+  const alias = join(target.home, "alias");
+  symlinkSync(target.root, alias);
+  const path = join(alias, target.payload.slice(target.root.length + 1));
+  const records = JSON.parse(target.records) as { version: number; records: RecordV3[] };
+  records.records[0]!.owned.push({
+    path, kind: "file", installedHash: new Bun.CryptoHasher("sha256").update(payloadBytes).digest("hex"),
+  });
+  writeFileSync(join(target.home, ".tret/records.json"), JSON.stringify(records));
+  expect((await run(["approve", "fixture", path, "--remove", "--yes", "--json"], target)).code).toBe(5);
+  expect(readFileSync(target.payload, "utf8")).toBe(payloadBytes);
+});
+
+test("an approved legacy package shim removal retains its shared scope", async () => {
+  const target = fixture("package");
+  rmSync(target.bin);
+  symlinkSync(target.payload, target.bin);
+  const records = JSON.parse(target.records) as { version: number; records: RecordV3[] };
+  delete records.records[0]!.managedBy;
+  records.records[0]!.owned = [{ path: target.bin, kind: "symlink", linkTarget: target.payload }];
+  writeFileSync(join(target.home, ".tret/records.json"), JSON.stringify(records));
+  expect((await run(["approve", "fixture", target.bin, "--remove", "--yes"], target)).code).toBe(0);
+  expect((await run(["uninstall", "fixture", "--approved-only", "--yes"], target)).code).toBe(0);
+  expect((await run(["uninstall", "fixture", "--yes", "--json"], target)).code).toBe(5);
+  expect(readFileSync(target.payload, "utf8")).toBe(payloadBytes);
+});

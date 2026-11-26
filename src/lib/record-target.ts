@@ -32,7 +32,7 @@ export type RecordTarget = {
  * is in memory only; blocked callers preserve the original record without saving this view.
  */
 export function recordTarget(record: RecordV3, home: AbsolutePath | undefined = Bun.env.HOME): RecordTarget {
-  const managedBy = record.managedBy ?? detectManagedPackage(record.executable, record.owned);
+  const managedBy = record.managedBy ?? detectManagedPackage(record.executable, record.owned, home);
   const managedInstall = record.managedInstall ?? detectManagedInstall(record.executable, record.owned);
 
   let target = record;

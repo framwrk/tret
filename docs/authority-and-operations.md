@@ -105,6 +105,11 @@ claim about machine-wide or historical reversal.
 and named unresolved scopes. Full recorded-scope preflight refuses before apply
 when any required authority, restoration or shared-scope check fails.
 
+Managed payloads and shared package roots are excluded through both their
+recorded spelling and current parent aliases. A marker is read as bounded
+recognition evidence. Recognized scopes persist when an explicitly approved
+launcher is removed from a legacy record.
+
 Native application supports regular files, symlinks and empty directories. Restore
 supports regular-file bytes and ordinary permission bits under an existing parent.
 Missing parents, hard-link aliases, special nodes and special permission bits are

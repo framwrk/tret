@@ -1,6 +1,9 @@
 import type { AbsolutePath, ManagedInstall, OwnedEntry } from "../types";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { lstatSync, readlinkSync } from "node:fs";
+
+import { managedScopeContains } from "./cleanup-authority";
+import { readFileIfExists } from "./atomic";
 
 // Managed-install recognition keeps skipped payloads visible and out of ordinary file cleanup.
 // A matching marker or root shape never authorizes recursive removal of its descendants.
@@ -88,7 +91,8 @@ export function withoutManagedInstallPaths<T extends { path: AbsolutePath }>(
   entries: readonly T[],
   managed: ManagedInstall,
 ): T[] {
-  return entries.filter((entry) => !isManagedInstallPath(entry.path, managed));
+  const inside = managedScopeContains(managed.root);
+  return entries.filter((entry) => !inside(entry.path));
 }
 
 /** A short label for a managed install, used in install/uninstall output. */
@@ -98,14 +102,20 @@ export function describeManagedInstall(managed: ManagedInstall): string {
 
 /** Whether a root's marker still matches a layout: kind, schemaVersion, and layout all agree. */
 function markerMatches(root: AbsolutePath, layout: ManagedInstallLayout): boolean {
-  const marker = readMarker(join(root, layout.marker));
-  return marker?.kind === layout.kind && marker.schemaVersion === layout.schemaVersion && marker.layout === layout.layout;
+  try {
+    const marker = readMarker(join(root, layout.marker));
+    return marker?.kind === layout.kind && marker.schemaVersion === layout.schemaVersion && marker.layout === layout.layout;
+  } catch {
+    return true;
+  }
 }
 
 /** Reads and parses a marker file; a missing, unreadable, or invalid marker is undefined. */
 function readMarker(path: AbsolutePath): Marker | undefined {
+  const bytes = readFileIfExists(path, 16 * 1024);
+  if (!bytes) return undefined;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
     if (typeof parsed !== "object" || parsed === null) return undefined;
     return parsed as Marker;
   } catch {

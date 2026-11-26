@@ -1,9 +1,10 @@
 import type { ApplianceOutcome, ApplyUninstallResult } from "./removal";
 import { FileStorage, RecordRevisionError } from "./store";
-import { VerifiedUninstallPlanner, claimedByOthers, sharedClaim } from "./uninstall-planner";
+import { claimedByOthers, sharedClaim } from "./uninstall-planner";
 import type { DurableOperation } from "./operation-log";
 import type { RecordV3 } from "../types";
 import { applyNativeAction } from "./native-action";
+import { buildCleanupPlan } from "./cleanup-plan";
 import { cleanupClaimChecker } from "./delegated-removal";
 import { normalizationDetails } from "./capture/diagnostics";
 import { normalizeJournal } from "./journal/normalize";
@@ -159,9 +160,10 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
         if (!action.approval) throw new Error("recovery action has no object-bound approval");
         const cursor = operation.application!.native?.[index];
         if (!cursor) {
-          const fresh = await new VerifiedUninstallPlanner().plan(current!, {
-            otherRecords: records,
+          const { plan: fresh } = await buildCleanupPlan(current!, records, {
+            home: storage.homeDir,
             force: application.plan.force,
+            approvedOnly: application.plan.scope === "approved-effects",
             getBlob: (blob) => storage.getBlob(blob),
           });
           if (!fresh.actions.some((candidate) => candidate.path === action.path && candidate.action === action.action))

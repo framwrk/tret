@@ -1,6 +1,7 @@
 import type { AbsolutePath, ManagedPackage, OwnedEntry, PackageManagerId } from "../types";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { lstatSync, readlinkSync } from "node:fs";
+import { managedScopeContains } from "./cleanup-authority";
 
 // Package-manager global mode. A global install lives in shared state every other global install
 // also edits: one `node_modules` (plus, for bun, a lockfile and manifest). Tret never records those
@@ -107,7 +108,8 @@ export function managedGlobalRoot(pkg: ManagedPackage, home: AbsolutePath | unde
 /** Recognized package scope for visibility and overlap checks; not removal authority. */
 export function managedPackageRemovalScope(pkg: ManagedPackage, home: AbsolutePath | undefined): AbsolutePath | undefined {
   const root = managedGlobalRoot(pkg, home);
-  return root === undefined ? undefined : join(root, "node_modules", pkg.package);
+  if (!root || (!validPackageName(pkg.package) && !/^@[a-z0-9][a-z0-9._~-]{0,213}$/i.test(pkg.package))) return undefined;
+  return join(root, "node_modules", pkg.package);
 }
 
 /** True when `path` is shared package-manager state that belongs to no single tool. */
@@ -129,8 +131,10 @@ export function withoutManagedGlobalPaths<T extends { path: AbsolutePath }>(
   pkg: ManagedPackage,
   home: AbsolutePath | undefined,
 ): T[] {
-  if (home === undefined) return [...entries];
-  return entries.filter((entry) => !isManagedGlobalPath(entry.path, pkg, home));
+  const root = managedGlobalRoot(pkg, home);
+  if (!root) return [...entries];
+  const inside = managedScopeContains(root);
+  return entries.filter((entry) => !inside(entry.path));
 }
 
 /** The package the path names below a `node_modules` root, handling a scoped `@scope/name`; undefined when outside it. */
@@ -141,8 +145,12 @@ function packageFromNodeModules(target: AbsolutePath, nodeModules: AbsolutePath)
   const segments = target.slice(prefix.length).split("/").filter(Boolean);
   const first = segments[0];
   if (first === undefined) return undefined;
-  if (first.startsWith("@")) return segments[1] === undefined ? undefined : `${first}/${segments[1]}`;
-  return first;
+  const candidate = first.startsWith("@") ? `${first}/${segments[1] ?? ""}` : first;
+  return validPackageName(candidate) ? candidate : undefined;
+}
+
+function validPackageName(name: string): boolean {
+  return name.length <= 214 && /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/i.test(name);
 }
 
 /** A short label for a managed package, used in install/uninstall output. */
