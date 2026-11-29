@@ -106,7 +106,8 @@ switch (mode) {
   }
 
   case "requires-sudo": {
-    const plan = document as { requiresSudo: boolean; actions: PlannedAction[] };
+    const plan = document as { scope: string; requiresSudo: boolean; actions: PlannedAction[] };
+    if (plan.scope !== "approved-effects") fail("the plan does not limit cleanup to approved effects");
     if (plan.requiresSudo !== true) fail("the plan does not report that sudo is required");
     const planned = plan.actions.find((action) => action.path === entry);
     if (planned === undefined) fail(`the plan does not mention ${entry}`);

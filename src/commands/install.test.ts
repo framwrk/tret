@@ -183,7 +183,7 @@ printf 'b\\n' > "$HOME/.sharedparent/b.conf"
 // record so those changes stay inspectable and removable instead of untracked leftovers.
 const NO_EXECUTABLE_SCRIPT = `#!/bin/bash
 set -eC
-mkdir -p "$HOME/.config/noexec"
+mkdir -p "$HOME/.config/noexec" "$HOME/.local/share"
 printf 'config\\n' > "$HOME/.config/noexec/config"
 printf 'state\\n' > "$HOME/.local/share/noexec-state"
 `;
@@ -691,6 +691,7 @@ describe("install -> list -> uninstall", () => {
 
   test("a fresh no-executable install keeps a partial record and uninstalls its changes", async () => {
     const home = makeHome();
+    mkdirSync(join(home, ".local", "share"));
     const server = serve(NO_EXECUTABLE_SCRIPT);
     const config = join(home, ".config", "noexec", "config");
     try {
@@ -701,6 +702,7 @@ describe("install -> list -> uninstall", () => {
       const record = records[0]!;
       // Without --name, the final URL path segment (`install.sh`) is the deterministic fallback.
       expect(record).toMatchObject({ name: "install", executable: "" });
+      expect(record.capture.segments[0]?.exitCode).toBe(0);
 
       expect(record.owned.some((entry) => entry.path === config)).toBe(true);
 
@@ -721,6 +723,7 @@ describe("install -> list -> uninstall", () => {
 
       expect(await runCli(["uninstall", "install", "--yes", "--approved-only"], home)).toBe(0);
       expect(existsSync(config)).toBe(false);
+      expect(existsSync(join(home, ".local", "share", "noexec-state"))).toBe(false);
       expect(readStore(home).records).toHaveLength(0);
     } finally {
       await server.stop();
