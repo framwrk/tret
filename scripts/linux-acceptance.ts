@@ -469,7 +469,7 @@ printf 'setting = 1\\n' > "$HOME/.config/nct/config"
 
 const NO_EXECUTABLE_INSTALLER = `#!/bin/bash
 set -eC
-mkdir -p "$HOME/.config/noexec"
+mkdir -p "$HOME/.config/noexec" "$HOME/.local/share"
 printf 'config\\n' > "$HOME/.config/noexec/config"
 printf 'state\\n' > "$HOME/.local/share/noexec-state"
 `;
@@ -943,6 +943,7 @@ async function scenarioNoExecutablePartialRecord(binary: string): Promise<void> 
   const ctx = contextFor("no-executable");
   const server = FixtureServer.start();
   try {
+    mkdirSync(join(ctx.home, ".local", "share"));
     const url = server.add("/install.sh", NO_EXECUTABLE_INSTALLER);
     const installed = await runTret(ctx.home, ["install", "--yes", url, "--name", "noexec-tool"], binary);
     expectExit(installed, 1, "no-executable install");

@@ -133,14 +133,15 @@ const library = dlopen("libc.so.6", {
 try {
   // openat2 is syscall 437 on both supported Linux architectures; how is three u64 fields.
   const parent = process.argv[3].slice(0, process.argv[3].lastIndexOf("/"));
-  const anonymousHow = new BigUint64Array([0x410002n, 0o600n, 0n]);
+  const O_DIRECTORY = process.arch === "arm64" ? 0x4000 : 0x10000;
+  const anonymousHow = new BigUint64Array([BigInt(0x400002 | O_DIRECTORY), 0o600n, 0n]);
   const anonymous = Number(library.symbols.syscall(437, -100, Buffer.from(parent + "\0"), anonymousHow, 24));
   if (anonymous < 0) throw new Error("fixture unnamed temporary open failed");
   const anonymousAlias = library.symbols.dup(anonymous);
   if (anonymousAlias < 0) throw new Error("fixture temporary dup failed");
   try { writeSync(anonymousAlias, "anonymous bytes"); fchmodSync(anonymousAlias, 0o600); }
   finally { closeSync(anonymousAlias); closeSync(anonymous); }
-  const directory = library.symbols.open(Buffer.from(parent + "\0"), 0x210000, 0);
+  const directory = library.symbols.open(Buffer.from(parent + "\0"), 0x200000 | O_DIRECTORY, 0);
   if (directory < 0) throw new Error("fixture O_PATH directory open failed");
   const directoryAlias = library.symbols.dup(directory);
   closeSync(directory);
@@ -267,7 +268,7 @@ sudo -n env HOME="$HOME_STRACE" "$BIN" approve "$STRACE_NAME" "$FIXTURE_STRACE/r
 sudo -n chown -R "$(id -u):$(id -g)" "$HOME_STRACE"
 
 echo "privileged-e2e.sh: [strace] 3/4 the non-root dry-run must report that sudo is required"
-HOME="$HOME_STRACE" "$BIN" uninstall "$STRACE_NAME" --dry-run >"$WORK/dry-run.log" 2>&1 || {
+HOME="$HOME_STRACE" "$BIN" uninstall "$STRACE_NAME" --approved-only --dry-run >"$WORK/dry-run.log" 2>&1 || {
   cat "$WORK/dry-run.log" >&2
   fail "the non-root dry-run exited non-zero"
 }
@@ -275,11 +276,11 @@ HOME="$HOME_STRACE" "$BIN" uninstall "$STRACE_NAME" --dry-run >"$WORK/dry-run.lo
 # read from the run log it keeps under the temporary HOME, not from the captured output.
 DRY_RUN_LOG="$(ls -t "$HOME_STRACE"/.tret/logs/*-uninstall-*.log 2>/dev/null | head -n 1 || true)"
 [ -n "$DRY_RUN_LOG" ] || fail "the non-root dry-run wrote no run log"
-grep -q "re-run with sudo" "$DRY_RUN_LOG" || {
+grep -Fq "some entries are root-owned; ask an administrator to reconcile them" "$DRY_RUN_LOG" || {
   cat "$WORK/dry-run.log" >&2
   fail "the non-root dry-run did not report that sudo is required"
 }
-HOME="$HOME_STRACE" "$BIN" uninstall "$STRACE_NAME" --dry-run --json >"$WORK/dry-run.json" 2>"$WORK/dry-run-json.log" || {
+HOME="$HOME_STRACE" "$BIN" uninstall "$STRACE_NAME" --approved-only --dry-run --json >"$WORK/dry-run.json" 2>"$WORK/dry-run-json.log" || {
   cat "$WORK/dry-run-json.log" >&2
   fail "the non-root dry-run exited non-zero"
 }
@@ -290,13 +291,13 @@ HOME="$HOME_STRACE" "$BIN" uninstall "$STRACE_NAME" --dry-run --json >"$WORK/dry
 echo "privileged-e2e.sh: [strace] 4/4 the root uninstall must remove the root-owned file and drop the record"
 STRACE_RECORDS_BEFORE_REFUSAL="$(sha256sum "$HOME_STRACE/.tret/records.json" | cut -d' ' -f1)"
 set +e
-HOME="$HOME_STRACE" "$BIN" uninstall "$STRACE_NAME" --yes --json >"$WORK/unprivileged-refusal.json" 2>"$WORK/unprivileged-refusal.log"
+HOME="$HOME_STRACE" "$BIN" uninstall "$STRACE_NAME" --approved-only --yes --json >"$WORK/unprivileged-refusal.json" 2>"$WORK/unprivileged-refusal.log"
 STRACE_UNPRIVILEGED_STATUS=$?
 set -e
 [ "$STRACE_UNPRIVILEGED_STATUS" -eq 5 ] || fail "unprivileged apply must refuse before target changes (got $STRACE_UNPRIVILEGED_STATUS)"
 [ -f "$STRACE_ENTRY" ] || fail "unprivileged refusal removed the root fixture"
 [ "$(sha256sum "$HOME_STRACE/.tret/records.json" | cut -d' ' -f1)" = "$STRACE_RECORDS_BEFORE_REFUSAL" ] || fail "unprivileged refusal changed records"
-sudo -n env HOME="$HOME_STRACE" PATH="$PATH" "$BIN" uninstall "$STRACE_NAME" --yes --json >"$WORK/uninstall.json" \
+sudo -n env HOME="$HOME_STRACE" PATH="$PATH" "$BIN" uninstall "$STRACE_NAME" --approved-only --yes --json >"$WORK/uninstall.json" \
   2>"$WORK/uninstall.log" || {
   cat "$WORK/uninstall.log" >&2
   fail "the root uninstall exited non-zero"
