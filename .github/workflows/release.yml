@@ -4,6 +4,9 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: ${{ matrix.target }}
@@ -25,15 +28,37 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - run: bun run typecheck
       - run: bun test
       - name: Build
-        run: bash scripts/build.sh ${{ matrix.target }}
+        env:
+          TRET_RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash scripts/build.sh "$TARGET"
+          dist/tret-"$TARGET" --version --json |
+            bun -e 'if ((await Bun.stdin.json()).version !== process.env.TRET_RELEASE_TAG) process.exit(1)'
+      - name: Compare independent artifact manifests
+        env:
+          TRET_ACCEPTANCE_STRICT: "1"
+        run: bun scripts/artifact-acceptance.ts dist/tret-${{ matrix.target }}
       - name: Exercise the install script
         run: bash scripts/install.test.sh
+      - name: Require Linux native and privileged acceptance
+        if: startsWith(matrix.target, 'linux-')
+        env:
+          TRET_ACCEPTANCE_STRICT: "1"
+          TRET_BIN: dist/tret-${{ matrix.target }}
+        run: |
+          bun scripts/linux-acceptance.ts
+          bash scripts/privileged-e2e.sh
       # Linux targets also emit the standalone `tret-fanotify-linux-<arch>` helper
       # that the release job publishes for direct download. The helper pattern
       # simply matches nothing on the macOS targets, so one list covers both.
@@ -72,18 +97,23 @@ jobs:
       # extracts. A missing helper or a stale digest fails here, before the tag
       # has a release attached to it.
       - name: Verify release assets and checksums
-        run: bash scripts/verify-release.sh dist
-      # v0.x tags publish as pre-release; drop the flag once 1.0 ships.
+        env:
+          TRET_RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          bash scripts/validate-release.sh "$TRET_RELEASE_TAG"
+          bash scripts/verify-release.sh dist
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: >
-          gh release create "${{ github.ref_name }}"
-          dist/tret-darwin-arm64 dist/tret-darwin-arm64.tar.gz
-          dist/tret-darwin-x64 dist/tret-darwin-x64.tar.gz
-          dist/tret-linux-arm64 dist/tret-linux-arm64.tar.gz
-          dist/tret-linux-x64 dist/tret-linux-x64.tar.gz
-          dist/tret-fanotify-linux-arm64 dist/tret-fanotify-linux-x64
-          dist/checksums.txt
-          --title "${{ github.ref_name }}" --generate-notes
-          ${{ startsWith(github.ref_name, 'v0.') && '--prerelease' || '' }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=()
+          case "$TAG" in v0.*|*-*) flags+=(--prerelease);; esac
+          gh release create "$TAG" \
+            dist/tret-darwin-arm64 dist/tret-darwin-arm64.tar.gz \
+            dist/tret-darwin-x64 dist/tret-darwin-x64.tar.gz \
+            dist/tret-linux-arm64 dist/tret-linux-arm64.tar.gz \
+            dist/tret-linux-x64 dist/tret-linux-x64.tar.gz \
+            dist/tret-fanotify-linux-arm64 dist/tret-fanotify-linux-x64 \
+            dist/checksums.txt LICENSE NOTICE \
+            --verify-tag --title "$TAG" --generate-notes "${flags[@]}"
