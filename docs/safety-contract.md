@@ -123,10 +123,17 @@ inheritance. Copied descriptor tables and accumulated cwd spellings count agains
 the capture metadata budget. This is observed state, not historical alias
 reconstruction or proof that no events were missed.
 
-Exec calls are requested in raw form so strace does not decode their argv or
-environment strings into the audit file. Other syscall detail and user-facing run
-logs can still contain installer output or arguments; this is not general log
-redaction. See [strace output options](https://man7.org/linux/man-pages/man1/strace.1.html).
+Exec calls use raw arguments to omit argv and environment strings. The string
+limit is zero, which suppresses ordinary write buffers while preserving pathname
+and descriptor arguments. Filenames, link targets, and program output can still
+contain sensitive information. [strace output options](https://man7.org/linux/man-pages/man1/strace.1.html).
+
+Successful descriptor-range closes and close-on-exec updates are applied to the
+observed descriptor table. Namespace transitions without a verified path model
+suppress pathname inference. Successful asynchronous I/O, unsupported metadata
+changes, and privilege transitions reduce coverage. These observations cannot
+establish the last writer for an end-of-window fingerprint.
+
 The foreground launcher supplies the program exit status through a private channel.
 A separate keeper holds the operation lease until foreground work finishes, even
 if Tret is killed. The installer and its descendants receive the control and lease

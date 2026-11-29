@@ -416,7 +416,10 @@ done
 echo run >> "$HOME/.trace-runs"
 mkdir -p "$HOME/.local/share/traced"
 dd if=/dev/zero of="$HOME/.local/share/traced/large" bs=131072 count=1 status=none
-printf 'state\\n' > "$HOME/.local/share/traced/state"
+printf '%s\\n' 'synthetic-audit-write-payload-9380' > "$HOME/.local/share/traced/state"
+for audit in "$TMPDIR"/tret-strace-*/trace; do
+  if grep -Fq 'synthetic-audit-write-payload-9380' "$audit"; then exit 98; fi
+done
 if [ "\${TRET_FIXTURE_STRESS_AUDIT:-}" = 1 ]; then
   i=0
   while [ "$i" -lt 1500 ]; do

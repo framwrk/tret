@@ -14,8 +14,8 @@
 #
 # The script skips with exit 0 (and a "skipped" message) on a host that cannot run it: a non-Linux
 # host, an already-root process (the dry-run has to come from a non-root user), a host without sudo,
-# a host whose sudo needs a password, and a host without bun. It never fails the suite for an
-# environmental reason.
+# a host whose sudo needs a password, and a host without bun. Set
+# TRET_ACCEPTANCE_STRICT=1 to make missing prerequisites fatal.
 #
 # Usage:
 #   bash scripts/privileged-e2e.sh                     # uses dist/tret-linux-<arch>
@@ -27,6 +27,7 @@ CHECK="$ROOT/scripts/privileged-e2e-check.ts"
 TOOL="tret-e2e-tool"
 
 skip() {
+  [ "${TRET_ACCEPTANCE_STRICT:-0}" != 1 ] || fail "$1 (required in strict mode)"
   echo "privileged-e2e.sh: skipped: $1"
   exit 0
 }

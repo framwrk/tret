@@ -103,6 +103,22 @@ const UNSUPPORTED_SYSCALLS = new Set([
   "sendfile64",
   "copy_file_range",
   "splice",
+  "io_uring_setup",
+  "io_uring_enter",
+  "setuid",
+  "setgid",
+  "setreuid",
+  "setregid",
+  "setresuid",
+  "setresgid",
+  "setfsuid",
+  "setfsgid",
+  "setgroups",
+  "setns",
+  "chroot",
+  "pivot_root",
+  "mount",
+  "umount2",
   "fallocate",
   "chown",
   "lchown",
@@ -126,7 +142,7 @@ const UNSUPPORTED_SYSCALLS = new Set([
 ]);
 
 type Descriptor = { kind: "named" | "path-only" | "unnamed"; path?: AbsolutePath; closeOnExec: boolean };
-type ProcessState = { fds: Map<number, Descriptor>; cwd: { path?: AbsolutePath } };
+type ProcessState = { fds: Map<number, Descriptor>; cwd: { path?: AbsolutePath; unknownNamespace?: boolean } };
 
 type Pending = { at: number; pid?: number; syscall: string; args: string };
 
@@ -248,6 +264,8 @@ class StraceParser {
     if (UNSUPPORTED_SYSCALLS.has(syscall)) {
       // A successful unsupported syscall may have changed content the journal cannot see.
       if (!failed) {
+        if (syscall === "setns") this.processState(pid).cwd = { unknownNamespace: true };
+        if (syscall === "chroot" || syscall === "pivot_root") this.processState(pid).cwd.unknownNamespace = true;
         this.markUnsupported(syscall, undefined);
         this.emit({ op: "unsupported", at, pid, syscall, reason: unsupportedReason(syscall) });
       }
@@ -275,6 +293,12 @@ class StraceParser {
           state.fds = new Map([...state.fds].filter(([, descriptor]) => !descriptor.closeOnExec));
         }
         return;
+      case "unshare":
+        if (!failed) this.handleUnshare(pid, args[0]);
+        return;
+      case "close_range":
+        if (!failed) this.handleCloseRange(pid, args);
+        return;
       case "fcntl":
         if (!failed) this.handleFcntl(pid, args, ret);
         return;
@@ -288,7 +312,8 @@ class StraceParser {
       case "pwrite64":
       case "writev":
       case "pwritev":
-        if (!failed) this.handleWrite(at, pid, args);
+      case "pwritev2":
+        if (!failed && Number.parseInt(ret) > 0) this.handleWrite(at, pid, args);
         return;
       case "truncate":
         if (!failed) this.emitWrite(at, pid, this.resolvePath(args[0], pid));
@@ -384,6 +409,7 @@ class StraceParser {
 
     let mode = parseMode(args[args.length - 1]);
     let constrained = false;
+    if (this.processState(pid).cwd.unknownNamespace) return;
     if (syscall === "openat2") {
       const how = openHow(args[2]);
       mode = parseMode(how?.mode);
@@ -514,6 +540,7 @@ class StraceParser {
   }
 
   private resolveFd(pid: number | undefined, raw: string | undefined): AbsolutePath | undefined {
+    if (this.processState(pid).cwd.unknownNamespace) return undefined;
     const descriptor = this.descriptor(pid, raw);
     return descriptor?.kind === "named" ? descriptor.path : undefined;
   }
@@ -538,7 +565,59 @@ class StraceParser {
       return;
     }
     this.options.budget?.consume("metadataBytes", sharing.files ? 256 : parent.fds.size * 64 + 256);
-    this.processes.set(key, { fds: sharing.files ? parent.fds : new Map(parent.fds), cwd: sharing.fs ? parent.cwd : { ...parent.cwd } });
+    this.processes.set(key, {
+      fds: sharing.files ? parent.fds : new Map(parent.fds),
+      cwd: sharing.namespace ? { unknownNamespace: true } : sharing.fs ? parent.cwd : { ...parent.cwd },
+    });
+    if (this.processes.get(key)?.cwd.unknownNamespace) this.diagnose("child filesystem namespace is unknown");
+    if (sharing.untraced) this.diagnose("clone requested an untraced child; descendant coverage is unknown");
+  }
+
+  private handleUnshare(pid: number | undefined, raw: string | undefined): void {
+    const state = this.processState(pid);
+    const flags = raw?.split("|").map((flag) => flag.trim()) ?? [];
+    if (!flags.length || flags.some((flag) => flag !== "CLONE_FILES" && flag !== "CLONE_FS" && flag !== "0")) {
+      state.cwd = { unknownNamespace: true };
+      this.diagnose("unshare changed unverified process state");
+      return;
+    }
+    if (flags.includes("CLONE_FILES")) {
+      this.options.budget?.consume("metadataBytes", state.fds.size * 96);
+      state.fds = new Map(state.fds);
+    }
+    if (flags.includes("CLONE_FS")) state.cwd = { ...state.cwd };
+  }
+
+  private handleCloseRange(pid: number | undefined, args: string[]): void {
+    const state = this.processState(pid);
+    const bound = (raw: string | undefined) => {
+      if (raw === "~0U" || raw === "~0") return 0xffffffff;
+      if (!raw || !/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(raw)) return undefined;
+      const value = Number(raw);
+      return value <= 0xffffffff ? value : undefined;
+    };
+    const first = bound(args[0]);
+    const last = bound(args[1]);
+    const flags = args[2]?.split("|").map((flag) => flag.trim()) ?? [];
+    const modes: Record<string, number> = {
+      "0": 0, "2": 2, "4": 4, "6": 6, "0x0": 0, "0x2": 2, "0x4": 4, "0x6": 6,
+      CLOSE_RANGE_UNSHARE: 2, CLOSE_RANGE_CLOEXEC: 4,
+    };
+    if (first === undefined || last === undefined || first > last || !flags.length || flags.some((flag) => !Object.hasOwn(modes, flag))) {
+      state.fds.clear();
+      this.diagnose("close_range bounds or flags could not be decoded; descriptor state is unknown");
+      return;
+    }
+    const mode = flags.reduce((bits, flag) => bits | modes[flag]!, 0);
+    if (mode & 2) {
+      this.options.budget?.consume("metadataBytes", state.fds.size * 96);
+      state.fds = new Map(state.fds);
+    }
+    for (const [fd, descriptor] of state.fds) {
+      if (fd < first || fd > last) continue;
+      if (mode & 4) state.fds.set(fd, { ...descriptor, closeOnExec: true });
+      else state.fds.delete(fd);
+    }
   }
 
   private handleFcntl(pid: number | undefined, args: string[], ret: string): void {
@@ -559,7 +638,7 @@ class StraceParser {
   }
 
   private resolvePath(raw: string | undefined, pid?: number, unscoped = false): AbsolutePath | undefined {
-    if (raw === undefined) return undefined;
+    if (raw === undefined || this.processState(pid).cwd.unknownNamespace) return undefined;
     const value = decodeStraceString(raw);
     if (value === undefined) return undefined;
     return this.absolute(value, undefined, pid, unscoped);
@@ -567,7 +646,7 @@ class StraceParser {
 
   /** Resolves `(dirfd, path)` pairs, honoring an annotated dirfd and `AT_FDCWD`. */
   private resolvePathAt(dirfd: string | undefined, raw: string | undefined, pid: number | undefined, unscoped = false): AbsolutePath | undefined {
-    if (raw === undefined) return undefined;
+    if (raw === undefined || this.processState(pid).cwd.unknownNamespace) return undefined;
     const value = decodeStraceString(raw);
     if (value === undefined) return undefined;
     return this.absolute(value, dirfd, pid, unscoped);
@@ -873,20 +952,24 @@ function openFlags(raw: string): { known: boolean; created: boolean; exclusive: 
     truncated: naming && (bits & 0x200n) !== 0n };
 }
 
-function cloneSharing(raw: string): { files: boolean; fs: boolean } | undefined {
+function cloneSharing(raw: string): { files: boolean; fs: boolean; namespace: boolean; untraced: boolean } | undefined {
   const supported = new Set(["CLONE_VM", "CLONE_FS", "CLONE_FILES", "CLONE_SIGHAND", "CLONE_PIDFD", "CLONE_PTRACE", "CLONE_VFORK", "CLONE_PARENT", "CLONE_THREAD", "CLONE_NEWNS", "CLONE_SYSVSEM", "CLONE_SETTLS", "CLONE_PARENT_SETTID", "CLONE_CHILD_CLEARTID", "CLONE_DETACHED", "CLONE_UNTRACED", "CLONE_CHILD_SETTID", "CLONE_NEWCGROUP", "CLONE_NEWUTS", "CLONE_NEWIPC", "CLONE_NEWUSER", "CLONE_NEWPID", "CLONE_NEWNET", "CLONE_IO", "CLONE_CLEAR_SIGHAND", "CLONE_INTO_CGROUP", "CLONE_NEWTIME", "SIGCHLD"]);
-  let files = false, fs = false;
+  let files = false, fs = false, namespace = false, untraced = false;
   for (const flag of raw.split("|").map(value => value.trim())) {
     if (/^(?:0x[0-9a-f]+|0[0-7]+|[1-9][0-9]*|0)$/i.test(flag)) {
       const bits = BigInt(/^0[0-7]+$/.test(flag) ? `0o${flag.slice(1)}` : flag);
       if (bits > 0x3ffffffffn) return;
       files ||= (bits & 0x400n) !== 0n; fs ||= (bits & 0x200n) !== 0n;
+      namespace ||= (bits & 0x10020000n) !== 0n;
+      untraced ||= (bits & 0x00800000n) !== 0n;
     } else {
       if (!supported.has(flag)) return;
       files ||= flag === "CLONE_FILES"; fs ||= flag === "CLONE_FS";
+      namespace ||= flag === "CLONE_NEWNS" || flag === "CLONE_NEWUSER";
+      untraced ||= flag === "CLONE_UNTRACED";
     }
   }
-  return { files, fs };
+  return { files, fs, namespace, untraced };
 }
 
 function parseMode(raw: string | undefined): number | undefined {
@@ -930,6 +1013,10 @@ function unsupportedReason(syscall: string): string {
   if (syscall.startsWith("chown") || syscall.startsWith("lchown") || syscall.startsWith("fchown")) {
     return "ownership changes are not represented in a v3 record";
   }
+  if (syscall.startsWith("io_uring_")) return "asynchronous I/O effects cannot be reconstructed from syscall arguments";
+  if (/^(?:set(?:fs|res|re)?[ug]id|setgroups)$/.test(syscall)) return "a privilege transition may change tracing coverage";
+  if (["setns", "chroot", "pivot_root", "mount", "umount2"].includes(syscall))
+    return "a filesystem namespace or mount transition makes path attribution uncertain";
   if (syscall.includes("xattr")) return "extended-attribute changes are not represented in a v3 record";
   if (syscall.startsWith("mknod") || syscall.startsWith("mkfifo"))
     return "special-file creation is not represented in a v3 record";

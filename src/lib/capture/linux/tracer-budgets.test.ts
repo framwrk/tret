@@ -32,7 +32,8 @@ done
 `,
     { mode: 0o755 },
   );
-  const budget = new CaptureBudget({ ...DEFAULT_CAPTURE_LIMITS, maxAuditBytes: 1024 });
+  const auditLimit = 4 * 1024;
+  const budget = new CaptureBudget({ ...DEFAULT_CAPTURE_LIMITS, maxAuditBytes: auditLimit });
   const tracer = new StraceTracer({ pid: process.pid, roots: ["/scope"], budget }, { stracePath: fake, env: { HOME: root } });
   try {
     await tracer.attachProcess();
@@ -42,16 +43,17 @@ done
     expect((await tracer.status()).active).toBe(false);
     const args = readFileSync(join(root, "trace-args"), "utf8").split("\n");
     expect(args).toContain("raw=execve,execveat");
+    expect(args[args.indexOf("-s") + 1]).toBe("0");
     expect(args).toContain("-q");
     expect(args).not.toContain("-qq");
     const calls = args.find(value => value.startsWith("trace="))!.slice(6).split(",");
-    for (const call of ["chdir", "fchdir", "fork", "vfork", "clone", "clone3", "execve", "execveat", "fcntl"])
+    for (const call of ["chdir", "fchdir", "fork", "vfork", "clone", "clone3", "execve", "execveat", "fcntl", "close_range", "splice", "io_uring_enter", "setresuid"])
       expect(calls).toContain(call);
     const path = readFileSync(join(root, "trace-path"), "utf8");
-    expect(statSync(path).size).toBeLessThanOrEqual(1024);
+    expect(statSync(path).size).toBeLessThanOrEqual(auditLimit);
     await tracer.stop();
     expect(tracer.losses().join(" ")).toMatch(/audit|file size|SIGXFSZ/i);
-    expect(budget.used.auditBytes).toBeLessThanOrEqual(1024);
+    expect(budget.used.auditBytes).toBeLessThanOrEqual(auditLimit);
   } finally {
     await tracer.stop();
   }
