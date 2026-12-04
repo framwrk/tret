@@ -27,6 +27,23 @@ export function canonicalCandidate(path: string): string {
   }
 }
 
+export function managedScopeContains(root: string): (path: string) => boolean {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = nativeRealpath(root);
+  } catch {
+    canonicalRoot = canonicalCandidate(root);
+  }
+  const platform = currentPlatform();
+  const insensitive = platform.case.detect(canonicalRoot) === "insensitive";
+  const key = (path: string) => insensitive ? path.toLowerCase() : path;
+  const roots = new Set([key(root), key(canonicalRoot)]);
+  const scopes = [...roots];
+  const matches = (candidate: string) => scopes.some((scope) =>
+    candidate === scope || candidate.startsWith(scope.endsWith("/") ? scope : scope + "/"));
+  return (path) => matches(key(path)) || matches(key(canonicalCandidate(path)));
+}
+
 /** One root policy for approval, planning and application, including legacy-record candidates. */
 export function protectedCleanupPath(path: string, home = process.env.HOME): string | undefined {
   if (!isAbsolute(path) || path.includes("\0") || path.split("/").includes("..")) return "unsafe path spelling";

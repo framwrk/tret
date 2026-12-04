@@ -101,14 +101,19 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
   // Roots are resolved once, so a symlinked ancestor (for example `/var` -> `/private/var` on a
   // test host) cannot make every in-root path read as an escape.
   const resolvedRoots: { root: AbsolutePath; resolved: AbsolutePath }[] = [];
+  const unavailableRoots = new Set<AbsolutePath>();
   for (const root of roots) {
     input.budget?.check();
     try {
-      resolvedRoots.push({ root, resolved: await resolveCached(inspector, root, resolved) });
+      const resolvedRoot = await resolveCached(inspector, root, resolved);
+      if (excluded(resolvedRoot)) unavailableRoots.add(root);
+      else resolvedRoots.push({ root, resolved: resolvedRoot });
     } catch {
       note(`observe root could not be resolved: ${root}`);
     }
   }
+  if (unavailableRoots.size) note("observation roots resolving into private Tret state were excluded");
+  const activeRoots = roots.filter((root) => !unavailableRoots.has(root));
   resolvedRoots.sort((a, b) => b.resolved.length - a.resolved.length);
 
   for (const { record } of ordered) {
@@ -119,8 +124,8 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
     }
 
     if (record.op === "rename") {
-      const fromCheck = await checkPaths([record.from], inspector, roots, resolvedRoots, resolved, excluded, outsideScope);
-      const toCheck = await checkPaths([record.to], inspector, roots, resolvedRoots, resolved, excluded, outsideScope);
+      const fromCheck = await checkPaths([record.from], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      const toCheck = await checkPaths([record.to], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
       const from = fromCheck.kind === "ok" ? fromCheck.paths[0] : undefined;
       const to = toCheck.kind === "ok" ? toCheck.paths[0] : undefined;
       if (!from && !to) {
@@ -167,7 +172,7 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
       continue;
     }
 
-    const check = await checkPaths([record.path], inspector, roots, resolvedRoots, resolved, excluded, outsideScope);
+    const check = await checkPaths([record.path], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
     if (check.kind === "out-of-scope") continue;
     if (check.kind === "escaped") {
       note(`a traced path was dropped because it does not stay inside the observe roots: ${check.path}`);
@@ -287,7 +292,7 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
       }
       for (const path of descendants) {
         input.budget?.check();
-        const checked = await checkPaths([path], inspector, roots, resolvedRoots, resolved, excluded, outsideScope);
+        const checked = await checkPaths([path], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
         if (checked.kind !== "ok") continue;
         const target = checked.paths[0]!;
         const before = baselineNode(baseline, target);

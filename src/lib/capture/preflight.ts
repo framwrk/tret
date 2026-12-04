@@ -5,6 +5,7 @@ import type { CaptureBackend } from "./backend";
 import { CaptureBudget } from "./budget";
 import { heuristicFallbackRoots } from "./fallback";
 import { isJsonMode } from "../json-output";
+import { observationRootAccess } from "../system-scope";
 
 export class CaptureConsentError extends Error {
   constructor(reason: string) {
@@ -82,7 +83,12 @@ export async function prepareCapture(options: {
     log(`\tprivate blob limits: ${limits.maxBlobBytes} bytes each, ${limits.maxStoreBytes} stored bytes including staging; retained evidence is never evicted automatically`);
     log(`\tlive event checkpoints: at most ${MAX_LIVE_CHECKPOINTS} changed prefixes, every ${LIVE_CHECKPOINT_INTERVAL_MS}ms; snapshot-only observation keeps its baseline until close`);
     if (!plan.backend || plan.backend.completeness !== "complete" || plan.backend !== options.primary) log(`\t${detail}`);
-    for (const root of plan.roots) log(`\tobserve ${root}`);
+    for (const root of plan.roots) {
+      const access = observationRootAccess(root);
+      log(`\tobserve ${root} (${access})`);
+      if (access === "unverifiable") plan.budget.note(`observation root access is unverifiable: ${root}`);
+    }
+    log("\tservice definitions are filesystem observations; active services and other external effects require manual verification");
     for (const root of options.omittedRoots ?? []) log(`\tomitted root entry: ${root}`);
     for (const root of options.roots.filter((root) => !plan.roots.includes(root))) log(`\texcluded from fallback: ${root}`);
     log("\tprivate Tret state and reserved staging are excluded; sensitive-name exclusions apply to backup content");

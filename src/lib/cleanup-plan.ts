@@ -4,12 +4,15 @@ import { findDelegatedRemovalConflicts, formatDelegatedRemovalConflict } from ".
 import type { RecordV3 } from "../types";
 import type { Storage } from "./storage";
 import { VerifiedUninstallPlanner } from "./uninstall-planner";
+import { dirname } from "node:path";
+import { manualCleanupChecks } from "./system-scope";
 import { unverifiedShellEdits } from "./shellconfig";
 
 export type CleanupPlanOptions = {
   home?: string;
   force?: boolean;
   approvedOnly?: boolean;
+  retainRuntime?: boolean;
   getBlob?: Storage["getBlob"];
   planner?: UninstallPlanner;
 };
@@ -22,8 +25,38 @@ export async function buildCleanupPlan(record: RecordV3, records: RecordV3[], op
     formatDelegatedRemovalConflict,
   );
   const blocked = delegatedRemovalBlocks(target);
-  const blockedShell = unverifiedShellEdits(target.record, undefined, home);
-  const fullPlan = await (options.planner ?? new VerifiedUninstallPlanner()).plan(target.record, {
+  const runtime = new Set(record.evidence?.filter((entry) => entry.origin === "trace").map((entry) => entry.path));
+  for (const segment of record.capture.segments)
+    for (const entry of segment.observations?.entries ?? [])
+      if (entry.disposition === "new-candidate") runtime.add(entry.path);
+  const scoped = { ...target.record };
+  const runtimeRetained = [];
+  if (!options.approvedOnly && options.retainRuntime !== false) {
+    const containers = new Set<string>();
+    for (const section of ["owned", "mutated", "deleted"] as const) {
+      for (const { path } of scoped[section])
+        if (runtime.has(path)) runtimeRetained.push({ path, reason: "runtime-observation" });
+    }
+    for (const { path } of runtimeRetained) {
+      let parent = dirname(path);
+      while (!containers.has(parent)) {
+        containers.add(parent);
+        const next = dirname(parent);
+        if (next === parent) break;
+        parent = next;
+      }
+    }
+    scoped.owned = scoped.owned.filter((entry) => {
+      if (runtime.has(entry.path)) return false;
+      if (entry.kind !== "directory" || !containers.has(entry.path)) return true;
+      runtimeRetained.push({ path: entry.path, reason: "runtime-container" });
+      return false;
+    });
+    scoped.mutated = scoped.mutated.filter((entry) => !runtime.has(entry.path));
+    scoped.deleted = scoped.deleted.filter((entry) => !runtime.has(entry.path));
+  }
+  const blockedShell = unverifiedShellEdits(scoped, undefined, home);
+  const fullPlan = await (options.planner ?? new VerifiedUninstallPlanner()).plan(scoped, {
     otherRecords: records,
     home,
     force: options.force,
@@ -39,7 +72,7 @@ export async function buildCleanupPlan(record: RecordV3, records: RecordV3[], op
           path: action.path,
           reason: action.action === "conflict" || action.action === "skip" ? action.reason : "outside-approved-scope",
         }))
-    : [];
+    : runtimeRetained;
   if (options.approvedOnly)
     for (const path of delegatedScopes(target, home)) retained.push({ path, reason: "unverified-managed-scope" });
   const globallyBlocked = !options.approvedOnly && (conflicts.length > 0 || blocked.length > 0 || blockedShell.length > 0);
@@ -64,9 +97,16 @@ export async function buildCleanupPlan(record: RecordV3, records: RecordV3[], op
     }
     if (segment.normalization?.omitted) coverageGaps.add("some normalization diagnostics were omitted");
   }
+  const manualChecks = manualCleanupChecks(
+    [...record.owned, ...record.mutated, ...record.deleted].map(({ path }) => path),
+    home, record.privilege === "root",
+  );
+  if (manualChecks.some(({ reason }) => reason === "service-state-unknown"))
+    coverageGaps.add("service definitions were observed; active service state requires manual verification");
   const plan: UninstallPlan = {
     coverageGaps: [...coverageGaps],
     ...fullPlan,
+    ...(manualChecks.length ? { manualChecks } : {}),
     actions,
     retained,
     scope: options.approvedOnly ? "approved-effects" : "recorded-effects",

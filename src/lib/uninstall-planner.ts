@@ -5,6 +5,7 @@ import { ownershipConfidence, ownershipMarker, ownershipNote } from "./ownership
 import type { BlobId } from "./storage";
 import { FileStorage } from "./store";
 import type { FilesystemIdentity } from "./filesystem-identity";
+import type { ManualCleanup } from "./system-scope";
 import type { Storage } from "./storage";
 import { candidateEffects } from "./records-v4";
 import { cleanupClaimChecker } from "./delegated-removal";
@@ -79,6 +80,7 @@ export type UninstallAction =
 /** A conservative, side-effect-free uninstall plan; applying it lands in phase 7. */
 export type UninstallPlan = {
   coverageGaps?: string[];
+  manualChecks?: ManualCleanup[];
   scope?: "recorded-effects" | "approved-effects";
   retained?: Array<{ path: string; reason: string }>;
   force?: boolean;

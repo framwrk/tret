@@ -1,7 +1,8 @@
 import { MemoryBaseline, RealFsInspector, captureBaseline } from "./linux/inspect";
 import { afterEach, expect, test } from "bun:test";
-import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { diffScopedSnapshots, readFileBytes } from "./macos/scoped";
+import { MacosHeuristicCaptureBackend } from "./macos/backend";
 import type { ScopedSnapshot } from "./macos/scoped";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -91,4 +92,32 @@ test("baseline absence requires an enumerated parent or a known missing root", (
   baseline.missing("/missing-root");
   expect(baseline.state("/missing-root/file")).toBe("absent");
   expect(baseline.snapshot()).toContainEqual({ path: "/missing-root", kind: "unknown", presence: "absent" });
+});
+
+test("both backends keep metadata while excluding credential bytes and private-state root aliases", async () => {
+  const home = fixture();
+  const roots = ["ordinary", ".ssh", ".aws", "Keychains", ".tret"].map((name) => join(home, name));
+  for (const directory of roots) {
+    mkdirSync(directory);
+    writeFileSync(join(directory, "config"), directory === roots[0] ? "allowed" : "synthetic private material");
+  }
+  const aliasRoots = roots.slice(1).map((directory, index) => {
+    const alias = join(home, `alias-${index}`);
+    symlinkSync(directory, alias);
+    return join(alias, "config");
+  });
+  const credential = join(home, ".NETRC");
+  writeFileSync(credential, "synthetic private material");
+  const selected = [...roots, ...aliasRoots, credential];
+  const backups = { enabled: true, sizeLimitBytes: 1024 };
+  const linux = await captureBaseline(selected, { home, backups });
+  const mac = await new MacosHeuristicCaptureBackend({ home }).start({ pid: process.pid, privilege: "user", roots: selected, backups });
+  for (const captured of [linux.beforeImages, mac.beforeImages]) {
+    expect([...(captured?.values() ?? [])].map((bytes) => new TextDecoder().decode(bytes))).toEqual(["allowed"]);
+  }
+  expect(linux.baseline.state(aliasRoots[0]!)).toBe("present");
+  expect(mac.baseline?.find((entry) => entry.path === aliasRoots[0])).toMatchObject({ presence: "present" });
+  expect(linux.baseline.state(aliasRoots.at(-1)!)).toBe("unknown");
+  expect(mac.baseline?.some((entry) => entry.path === aliasRoots.at(-1))).toBe(false);
+  await mac.stop();
 });

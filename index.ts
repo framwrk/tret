@@ -187,6 +187,7 @@ function help(): void {
     `Linux capture attempts strace even when already root; the experimental fanotify helper is never selected automatically; macOS uses a scoped heuristic snapshot. Weaker observation requires a separate confirmation or --allow-weaker-capture for this invocation, including heuristic fallback and --no-capture. --yes alone does not accept it. Trace refuses if neither backend can attach. Capture does not sandbox the installer or scan for malware.`,
   );
   info("");
+  info("Capture uses bounded user and system roots. Inspect lists retained data and system paths that need manual checks.");
   info(`Commands`);
   info(
     `\tinstall <url>     Run an installer inside a bounded capture window and record what it changes; paste the curl | bash line when no URL is given (alias: add)`,

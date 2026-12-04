@@ -163,3 +163,41 @@ test.each(["normal", "recovered"])(
     }
   },
 );
+
+test("default uninstall keeps approved trace candidates and reports their exact paths", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tret-runtime-retention-"));
+  homes.push(home);
+  const directory = join(home, "data");
+  mkdirSync(directory);
+  const document = join(directory, "document");
+  const binary = join(home, "tool");
+  writeFileSync(document, "runtime data");
+  writeFileSync(binary, "installation bytes");
+  const storage = new FileStorage({ homeDir: home });
+  const prior = await storage.saveRecord({
+    id: "tool", name: "tool", source: "install", url: "https://example.com/tool",
+    installedAt: "2026-11-26", executable: binary, scriptSha256: hash("script"), privilege: "user", caseSensitive: true,
+    owned: [{ path: binary, kind: "file", installedHash: hash("installation bytes") }, { path: directory, kind: "directory" }], mutated: [], deleted: [],
+    capture: { backend: "fixture", completeness: "complete", segments: [{ kind: "install", startedAt: "2026-11-26", endedAt: "2026-11-26" }] },
+  });
+  await storage.saveRecord({
+    ...prior, owned: [...prior.owned, { path: document, kind: "file", installedHash: hash("runtime data") }],
+  }, "trace");
+  async function run(args: string[]) {
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../../index.ts"), ...args], {
+      env: { ...process.env, HOME: home }, stdin: "ignore", stdout: "pipe", stderr: "ignore",
+    });
+    const [code, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+    return { code, stdout };
+  }
+  for (const path of [binary, document, directory]) expect((await run(["approve", "tool", path, "--remove", "--yes"])).code).toBe(0);
+  const result = await run(["uninstall", "tool", "--yes", "--json"]);
+  expect(result.code).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    removed: [binary], retained: [{ path: document, reason: "runtime-observation" }, { path: directory, reason: "runtime-container" }],
+  });
+  expect(readFileSync(document, "utf8")).toBe("runtime data");
+  expect((await storage.loadRecords())[0]?.owned.map(({ path }) => path)).toEqual([directory, document]);
+  expect((await run(["uninstall", "tool", "--approved-only", "--yes"])).code).toBe(0);
+  expect(existsSync(document)).toBe(false);
+});

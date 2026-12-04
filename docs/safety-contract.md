@@ -123,10 +123,17 @@ inheritance. Copied descriptor tables and accumulated cwd spellings count agains
 the capture metadata budget. This is observed state, not historical alias
 reconstruction or proof that no events were missed.
 
-Exec calls are requested in raw form so strace does not decode their argv or
-environment strings into the audit file. Other syscall detail and user-facing run
-logs can still contain installer output or arguments; this is not general log
-redaction. See [strace output options](https://man7.org/linux/man-pages/man1/strace.1.html).
+Exec calls use raw arguments to omit argv and environment strings. The string
+limit is zero, which suppresses ordinary write buffers while preserving pathname
+and descriptor arguments. Filenames, link targets, and program output can still
+contain sensitive information. [strace output options](https://man7.org/linux/man-pages/man1/strace.1.html).
+
+Successful descriptor-range closes and close-on-exec updates are applied to the
+observed descriptor table. Namespace transitions without a verified path model
+suppress pathname inference. Successful asynchronous I/O, unsupported metadata
+changes, and privilege transitions reduce coverage. These observations cannot
+establish the last writer for an end-of-window fingerprint.
+
 The foreground launcher supplies the program exit status through a private channel.
 A separate keeper holds the operation lease until foreground work finishes, even
 if Tret is killed. The installer and its descendants receive the control and lease
@@ -182,6 +189,8 @@ prior modes and whether the effect became a new candidate or was skipped.
 These window facts do not replace the install's original fingerprints,
 before-images or cleanup decisions. Runtime documents remain observations;
 running `trace --yes` grants no cleanup approval.
+Default uninstall also retains recorded parent directories that contain runtime
+observations and lists their exact paths in the cleanup receipt.
 
 The report retains at most 32 entries and 64 KiB, with exact paths/link text up to
 4096 UTF-8 bytes each. Invalid or over-limit entries are counted as omitted,
@@ -242,12 +251,9 @@ provenance. `inspect` marks the plan incomplete and lists `shell.blocked`, inclu
 missing profiles and configured direct snippet paths. Recognizing a profile path
 only authorizes refusal, never a write.
 
-Matching uses normalized recorded spellings and the declared platform table; it
-does not resolve symlink aliases. Equivalent target spellings, symlinked homes or
-profiles, and undeclared locations such as Linux `/etc/profile` or Darwin
-`~/.zshrc.d` can miss this shell-specific guard. They still require explicit
-per-effect cleanup approval. Broader identity-aware shell scope reporting remains
-open work; operation receipts retain unresolved recorded effects.
+Matching checks recorded spellings and resolves aliases of declared profiles
+and snippet directories. Undeclared profiles still require explicit per-effect
+cleanup approval. Operation receipts retain unresolved recorded effects.
 Because backups default to off, an install that edits a declared profile will
 usually remain blocked until manual reconciliation and an explicit tracking
 discard. Repeating the installer or adding `--force` does not resolve that state.
@@ -263,8 +269,9 @@ per-effect approval and recovery boundaries are described in
 
 Backups are opt-in and have a per-file limit. Both heuristic backends and Linux
 capture exclude the sensitive directory/file names declared in
-`src/constants.ts`, including `.ssh`, `.aws`, `.netrc`, and Keychains. Explicit
-observation roots do not override those content exclusions. Name-based exclusions
+`src/constants.ts`, including `.ssh`, `.aws`, `.netrc`, and Keychains. Backup checks match sensitive names case-insensitively in both the observed
+spelling and resolved parent path. Explicit observation roots still record
+permitted metadata. Private state is excluded through resolved root aliases. Name-based exclusions
 cannot identify every secret. Reads, streaming fingerprints, aggregate capture
 work and blob storage now have [numeric resource limits](capture-budgets.md).
 Over-budget, changing and unreadable content stays unavailable, with visible loss.

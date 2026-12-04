@@ -53,6 +53,22 @@ test("a running checkpoint blocks mutations, recovers as partial and never execu
   expect(existsSync(sentinel)).toBe(false);
 });
 
+test("recovering a prepared installer keeps the intent without publishing a provisional tool", async () => {
+  const { storage, record, sentinel } = fixture();
+  let id = "";
+  await storage.withOperation(async () => {
+    const operation = storage.operations.begin("install");
+    id = operation.id;
+    storage.operations.checkpoint(operation, { checkpoint: record, pins: ["a".repeat(64)] });
+  });
+  const receipt = await resumeOperation(storage, id);
+  expect(receipt.stage).toBe("partial");
+  expect(receipt.reason).toContain("before execution intent");
+  expect(receipt.pins).toEqual(["a".repeat(64)]);
+  expect(await storage.loadRecords()).toEqual([]);
+  expect(existsSync(sentinel)).toBe(false);
+});
+
 test("closed capture evidence is normalized if interruption preceded the final record build", async () => {
   const { home, storage, record, sentinel } = fixture();
   const path = join(home, "candidate");

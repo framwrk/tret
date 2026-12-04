@@ -195,3 +195,40 @@ test("only an exit notice for the observed root confirms launcher exit", () => {
   stream.write(Buffer.from("9 2.0 +++ exited with 0 +++\n"));
   expect(stream.rootExitObserved()).toBe(true);
 });
+
+test("close_range unshares and sets close-on-exec independently of the parent table", () => {
+  const result = trace([
+    [9, 'open("/h/shared", O_RDWR) = 3'],
+    [9, 'clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 10'],
+    [10, 'close_range(3, ~0U, CLOSE_RANGE_UNSHARE|CLOSE_RANGE_CLOEXEC) = 0'],
+    [10, 'write(3, ""..., 1) = 1'],
+    [10, 'execve(0x1234, 0x5678, 0x9abc) = 0'],
+    [10, 'write(3, ""..., 1) = 1'],
+    [9, 'pwritev2(3, [{iov_base=""..., iov_len=1}], 1, 0, 0) = 1'],
+    [9, 'close_range(0x3, 0xffffffff, 0) = 0'],
+    [9, 'write(3, ""..., 1) = 1'],
+  ]);
+  expect(result.records.filter((event) => event.op === "write").map((event) => event.pid)).toEqual([10, 9]);
+});
+
+test("an unverified filesystem namespace stops pathname inference for the process and its children", () => {
+  const result = trace([
+    [9, 'open("/h/before", O_RDWR) = 3'],
+    [9, 'unshare(CLONE_NEWNS) = 0'],
+    [9, 'open("/h/wrong-namespace", O_CREAT|O_EXCL|O_WRONLY, 0600) = 4'],
+    [9, 'write(3</h/before>, ""..., 1) = 1'],
+    [9, 'fork() = 10'],
+    [10, 'unlink("/h/wrong-namespace") = 0'],
+  ]);
+  expect(result.records).toMatchObject([{ op: "open", path: "/h/before" }]);
+  expect(result.diagnostics.join(" ")).toContain("unverified process state");
+});
+
+test("unsupported async I/O and successful privilege transitions reduce coverage", () => {
+  const result = trace([
+    [9, "io_uring_enter(3, 2, 0, 0, NULL, 0) = 2"],
+    [9, "setresuid(1000, 1000, 1000) = 0"],
+    [9, "splice(3, NULL, 4, NULL, 65536, 0) = -1 EBADF (Bad file descriptor)"],
+  ]);
+  expect(result.unsupported).toEqual(["io_uring_enter", "setresuid"]);
+});

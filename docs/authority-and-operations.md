@@ -98,12 +98,24 @@ was verified complete. Use `--approved-only` to explicitly select approved
 actions. Its receipt names retained paths and unknown coverage, and makes no
 claim about machine-wide or historical reversal.
 
+Default uninstall retains candidates first observed while tracing the running
+tool and reports their exact paths. The record stays available for a later
+explicit `--approved-only` cleanup if the user approves those individual actions.
+A tracked replacement still preflights the entire old record before proceeding.
+Shell-profile recognition also checks resolved names, so a profile alias
+cannot hide an unsupported edit.
+
 ## Supported scope and remaining limits
 
 `approve <tool> <path> --remove|--restore` approves one exact current object.
 `uninstall --approved-only` selects the approved effects and retains other claims
 and named unresolved scopes. Full recorded-scope preflight refuses before apply
 when any required authority, restoration or shared-scope check fails.
+
+Managed payloads and shared package roots are excluded through both their
+recorded spelling and current parent aliases. A marker is read as bounded
+recognition evidence. Recognized scopes persist when an explicitly approved
+launcher is removed from a legacy record.
 
 Native application supports regular files, symlinks and empty directories. Restore
 supports regular-file bytes and ordinary permission bits under an existing parent.

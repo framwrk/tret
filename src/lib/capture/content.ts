@@ -1,5 +1,36 @@
 import { CaptureBudget, CaptureBudgetError } from "./budget";
+import { basename, dirname, join } from "node:path";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { isSensitiveBackupPath } from "../../constants";
+import { nativeRealpath } from "../native-filesystem";
+import { privateStateFilter } from "./self-state";
+
+export function privateCaptureRoot(path: string, excluded: (path: string) => boolean): boolean {
+  if (excluded(path)) return true;
+  try {
+    return excluded(nativeRealpath(path));
+  } catch {
+    return false;
+  }
+}
+
+export async function readBackupContent(
+  path: string,
+  options: ContentReadOptions,
+  excluded = privateStateFilter(),
+  read?: typeof readBoundedContent,
+): Promise<Uint8Array | undefined> {
+  if (isSensitiveBackupPath(path) || excluded(path)) return undefined;
+  let canonical: string;
+  try {
+    canonical = join(nativeRealpath(dirname(path)), basename(path));
+  } catch {
+    options.budget?.note(`before-image path could not be resolved: ${path}`);
+    return undefined;
+  }
+  if (isSensitiveBackupPath(canonical) || excluded(canonical)) return undefined;
+  return read ? read(path, options) : readBoundedContent(canonical, options);
+}
 
 export type ContentReadOptions = { budget?: CaptureBudget; maxBytes?: number };
 const CHUNK_BYTES = 64 * 1024;

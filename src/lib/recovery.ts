@@ -1,9 +1,10 @@
 import type { ApplianceOutcome, ApplyUninstallResult } from "./removal";
 import { FileStorage, RecordRevisionError } from "./store";
-import { VerifiedUninstallPlanner, claimedByOthers, sharedClaim } from "./uninstall-planner";
+import { claimedByOthers, sharedClaim } from "./uninstall-planner";
 import type { DurableOperation } from "./operation-log";
 import type { RecordV3 } from "../types";
 import { applyNativeAction } from "./native-action";
+import { buildCleanupPlan } from "./cleanup-plan";
 import { cleanupClaimChecker } from "./delegated-removal";
 import { normalizationDetails } from "./capture/diagnostics";
 import { normalizeJournal } from "./journal/normalize";
@@ -18,6 +19,12 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
     const records = await storage.loadRecords();
     const application = operation.stage === "applying" ? operation.application : undefined;
     if (!application) {
+      if (operation.stage === "prepared") {
+        return storage.operations.checkpoint(operation, {
+          stage: "partial",
+          reason: "interrupted before execution intent was published",
+        });
+      }
       const checkpoint = operation.checkpoint;
       if (!checkpoint)
         return storage.operations.checkpoint(operation, {
@@ -140,17 +147,15 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
     const alreadyReduced = reduceRecordForRetry(prior, result);
     if (current && current.revision !== prior.revision && payload(current) !== payload(alreadyReduced))
       throw new RecordRevisionError(prior.id);
-    const pending = application.plan.actions.filter(
-      (action) => !application.outcomes.some((outcome) => outcome.path === action.path),
-    );
+    const pending = application.plan.actions.slice(application.nextAction);
     const shared = cleanupClaimChecker(records, prior, storage.homeDir);
     if (pending.some((action) => shared(action.path)))
       throw new Error("recovery scope overlaps another record's current claim");
     if (!current && pending.some((action) => action.action === "remove" || action.action === "restore"))
       throw new RecordRevisionError(prior.id);
 
-    for (const [index, action] of application.plan.actions.entries()) {
-      if (operation.application!.outcomes.some((outcome) => outcome.path === action.path)) continue;
+    for (const [offset, action] of pending.entries()) {
+      const index = application.nextAction + offset;
       let outcome: ApplianceOutcome;
       if (action.action === "skip") outcome = { path: action.path, outcome: "skipped", reason: action.reason };
       else if (action.action === "conflict" || action.action === "detected")
@@ -159,9 +164,11 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
         if (!action.approval) throw new Error("recovery action has no object-bound approval");
         const cursor = operation.application!.native?.[index];
         if (!cursor) {
-          const fresh = await new VerifiedUninstallPlanner().plan(current!, {
-            otherRecords: records,
+          const { plan: fresh } = await buildCleanupPlan(current!, records, {
+            home: storage.homeDir,
             force: application.plan.force,
+            approvedOnly: application.plan.scope === "approved-effects",
+            retainRuntime: operation.kind !== "replace",
             getBlob: (blob) => storage.getBlob(blob),
           });
           if (!fresh.actions.some((candidate) => candidate.path === action.path && candidate.action === action.action))
@@ -209,7 +216,7 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
         await storage.saveRecord(reduced);
       }
     } else if (current) await storage.removeRecord(current.id, current.revision);
-    const coverageIncomplete = application.plan.scope === "recorded-effects" && !!application.plan.coverageGaps?.length;
+    const coverageIncomplete = application.plan.scope === "recorded-effects" && (!!application.plan.coverageGaps?.length || !!application.plan.retained?.length);
     return storage.operations.checkpoint(operation, {
       stage: operation.kind === "replace" || coverageIncomplete ? "partial" : "completed",
       checkpoint: reduced,
@@ -217,7 +224,7 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
         operation.kind === "replace"
           ? "previous cleanup reconciled; replacement installer was not rerun"
           : coverageIncomplete
-            ? "tracked actions reconciled; capture gaps leave the requested scope unresolved"
+            ? "tracked actions reconciled; retained effects or capture gaps leave the requested scope unresolved"
             : "requested cleanup scope reconciled without repeating completed actions",
     });
   }, true);

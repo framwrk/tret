@@ -1,13 +1,14 @@
 import type { AbsolutePath, CaptureCompleteness } from "../../../types";
 import type { CaptureBackend, CaptureSession, CaptureStartOptions } from "../backend";
 import type { Journal, JournalEvent, JournalEventInput } from "../events";
-import { diffScopedSnapshots, filesToHash, hashBytes, hashFile, readFileBytes, scanScopedRoots, scopedPathKey } from "./scoped";
+import { diffScopedSnapshots, filesToHash, hashBytes, hashFile, scanScopedRoots, scopedPathKey } from "./scoped";
+import { privateCaptureRoot, readBackupContent } from "../content";
 import { CaptureBudget } from "../budget";
 import type { ContentReadOptions } from "../content";
 import { MACOS_PLATFORM } from "../../platform";
 import type { ScopedRootBounds } from "./scoped";
 import type { ScopedSnapshot } from "./scoped";
-import { isSensitiveBackupPath } from "../../../constants";
+
 import { isVolatileChurnPath } from "./scope";
 import { macosHomeRootBounds } from "./homeScope";
 import { privateStateFilter } from "../self-state";
@@ -53,7 +54,7 @@ export class MacosHeuristicCaptureBackend implements CaptureBackend {
   readonly caseSensitive: boolean;
   private readonly roots?: AbsolutePath[];
   private readonly hash: NonNullable<MacosHeuristicOptions["hash"]>;
-  private readonly read: NonNullable<MacosHeuristicOptions["read"]>;
+  private readonly read: MacosHeuristicOptions["read"];
   private readonly home?: string;
 
   constructor(options: MacosHeuristicOptions = {}) {
@@ -61,24 +62,25 @@ export class MacosHeuristicCaptureBackend implements CaptureBackend {
     this.caseSensitive = options.caseSensitive ?? MACOS_PLATFORM.case.defaultCaseSensitive;
     this.roots = options.roots;
     this.hash = options.hash ?? hashFile;
-    this.read = options.read ?? readFileBytes;
+    this.read = options.read;
     this.home = options.home ?? Bun.env.HOME;
   }
 
   async start(options: CaptureStartOptions): Promise<CaptureSession> {
     const budget = options.budget ?? new CaptureBudget();
     budget.ensurePhase();
-    const roots = options.roots.length > 0 ? options.roots : (this.roots ?? []);
+    const requestedRoots = options.roots.length > 0 ? options.roots : (this.roots ?? []);
     const caseSensitive = this.caseSensitive;
-    const rootBounds = this.homeRootBounds(roots);
     const privateState = privateStateFilter(this.home);
+    const roots = requestedRoots.filter((root) => !privateCaptureRoot(root, privateState));
+    const rootBounds = this.homeRootBounds(roots);
     const skip = (path: string) => privateState(path) || isVolatileChurnPath(path);
     const before: ScopedSnapshot | undefined =
       roots.length > 0 ? scanScopedRoots(roots, { caseSensitive, skip, rootBounds, budget }) : undefined;
     // When backups are enabled the start snapshot keeps each pre-existing file's bytes (within the
     // size limit) alongside its hash, so an overwrite or deletion later still has something to
     // restore. This is the one place content is read before the installer runs; off by default (D2).
-    const beforeImages = before === undefined ? new Map<string, Uint8Array>() : await this.captureBeforeImages(before, options, budget);
+    const beforeImages = before === undefined ? new Map<string, Uint8Array>() : await this.captureBeforeImages(before, options, budget, privateState);
     for (const reason of before?.errors ?? []) budget.note(`before-scan coverage unknown: ${reason}`);
     budget.check();
     budget.pause();
@@ -104,7 +106,9 @@ export class MacosHeuristicCaptureBackend implements CaptureBackend {
           };
         }
 
-        const after = scanScopedRoots(roots, { caseSensitive, skip, rootBounds, budget });
+        const publicRoots = roots.filter((root) => !privateCaptureRoot(root, privateState));
+        if (publicRoots.length !== roots.length) budget.note("an observation root now resolves into private Tret state");
+        const after = scanScopedRoots(publicRoots, { caseSensitive, skip, rootBounds, budget });
         for (const path of filesToHash(before, after)) {
           const hash = await this.hash(path, { budget });
           const node = after.entries.get(scopedPathKey(path, caseSensitive));
@@ -133,15 +137,15 @@ export class MacosHeuristicCaptureBackend implements CaptureBackend {
    * content by address. Over-limit or unreadable files are skipped: the mutation is still recorded,
    * it just is not restorable.
    */
-  private async captureBeforeImages(before: ScopedSnapshot, options: CaptureStartOptions, budget: CaptureBudget): Promise<Map<string, Uint8Array>> {
+  private async captureBeforeImages(before: ScopedSnapshot, options: CaptureStartOptions, budget: CaptureBudget, privateState: (path: string) => boolean): Promise<Map<string, Uint8Array>> {
     const backups = options.backups;
     const images = new Map<string, Uint8Array>();
     if (backups === undefined || !backups.enabled) return images;
 
     for (const node of before.entries.values()) {
-      if (node.kind !== "file" || node.size > backups.sizeLimitBytes || isSensitiveBackupPath(node.path)) continue;
+      if (node.kind !== "file" || node.size > backups.sizeLimitBytes) continue;
       const used = budget.used.backupBytes;
-      const bytes = await this.read(node.path, { budget, maxBytes: Math.min(backups.sizeLimitBytes, budget.limits.maxBlobBytes) });
+      const bytes = await readBackupContent(node.path, { budget, maxBytes: Math.min(backups.sizeLimitBytes, budget.limits.maxBlobBytes) }, privateState, this.read);
       if (bytes === undefined || bytes.byteLength > backups.sizeLimitBytes) {
         budget.note(`before-image unavailable for content comparison: ${node.path}`);
         continue;

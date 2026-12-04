@@ -78,6 +78,10 @@ fi
 
 # Install without sudo: the target is user-writable. An unwritable target
 # fails instead of falling back to sudo.
+if [ -L "$HOME/.tret" ] || [ -L "$INSTALL_DIR" ]; then
+  echo "Refusing an aliased installation directory." >&2
+  exit 1
+fi
 if [ -d "$INSTALL_DIR" ] && [ ! -w "$INSTALL_DIR" ]; then
   echo "$INSTALL_DIR is not writable." >&2
   exit 1
@@ -87,86 +91,127 @@ mkdir -p "$INSTALL_DIR" 2>/dev/null || {
   exit 1
 }
 
-# Scratch directory for the downloads; removed on exit. Partial temp files
-# from an interrupted install go with it.
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"; rm -f "$DEST.tmp" "$HELPER_DEST.tmp"' EXIT
+trap 'rm -rf "$TMP"' EXIT
 
-# Resolve the newest release tag from the API: the /releases/latest redirect
-# skips pre-releases, and until 1.0 every tret release is one.
-# A 200 body with no tag (empty releases list, proxy error page) otherwise
-# exits silently under pipefail, so validate the tag before using it.
-# The API body may be minified (one line) or pretty-printed, so match the
-# tag_name field itself instead of relying on line positions. -m stops after
-# one matching LINE, so with -o it would still print every tag_name on a
-# one-line body; head keeps only the first, which is the newest release.
-TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases" | { grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' || true; } | head -n1 | cut -d'"' -f4)" ||
-  { echo "Could not read releases for $REPO from the GitHub API." >&2; exit 1; }
-[ -n "$TAG" ] && [ "${TAG#v}" != "$TAG" ] || {
-  echo "No release tag found for $REPO - is there a published release?" >&2
-  exit 1
+download() (
+  local limit="$1" url="$2" output="$3"
+  ulimit -S -f "$((limit / 1024))"
+  curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize "$limit" -o "$output" "$url"
+  [ "$(wc -c <"$output")" -le "$limit" ]
+)
+
+asset_sha() {
+  awk -v asset="$1" '$2 == asset {
+    if (++n > 1 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/) exit 1
+    digest=$1
+  } END { if (n == 1 && digest != "") print digest; else if (n != 0) exit 1 }' "$TMP/checksums.txt"
 }
+
+download 1048576 "https://api.github.com/repos/$REPO/releases" "$TMP/releases.json"
+TAG="$( { grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$TMP/releases.json" || true; } | sed -n '1p' | cut -d'"' -f4)"
+TAG_PATTERN='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9]*[A-Za-z-][0-9A-Za-z-]*|0|[1-9][0-9]*)(\.([0-9]*[A-Za-z-][0-9A-Za-z-]*|0|[1-9][0-9]*))*)?$'
+[[ "$TAG" =~ $TAG_PATTERN ]] || { echo "Invalid release tag for $REPO." >&2; exit 1; }
 BASE="https://github.com/$REPO/releases/download/$TAG"
-curl -fsSL "$BASE/checksums.txt" -o "$TMP/checksums.txt"
-
-# The release checksum for the raw binary. An empty result means no entry for
-# this platform, and the install fails here instead of skipping verification.
-EXPECTED="$(grep " $BINARY\$" "$TMP/checksums.txt" | cut -d' ' -f1)" ||
-  { echo "No checksum entry for $BINARY in $TAG's checksums.txt." >&2; exit 1; }
-
-# Linux releases ship the privileged fanotify capture helper beside the binary
-# (plan 02 item 3). When this release has one for this platform, an up-to-date
-# binary still reinstalls the pair unless the installed helper also matches.
+download 65536 "$BASE/checksums.txt" "$TMP/checksums.txt"
+EXPECTED="$(asset_sha "$BINARY")"
+[ -n "$EXPECTED" ] || { echo "No checksum entry for $BINARY in $TAG." >&2; exit 1; }
 HELPER_SHA=""
 if [ "$OS" = "linux" ]; then
-  HELPER_SHA="$(grep " tret-fanotify-$OS-$ARCH\$" "$TMP/checksums.txt" | cut -d' ' -f1 || true)"
+  HELPER_SHA="$(asset_sha "tret-fanotify-$OS-$ARCH")"
 fi
 
-# A hash match means the newest release is already installed: say so and
-# skip the download. A locally built binary never matches and gets updated,
-# and so does a matching binary whose execute bit was lost. A directory at
-# $DEST cannot be replaced by an install, so refuse instead of letting mv
-# file the new binary inside it.
-if [ -d "$DEST" ]; then
-  echo "$DEST is a directory - remove it and rerun the install." >&2
+CURRENT="$INSTALL_DIR/current"
+VERSIONS="$INSTALL_DIR/versions"
+
+check_slot() {
+  local path="$1" target="$2"
+  if [ -L "$path" ]; then
+    [ "$(readlink "$path")" = "$target" ] || { echo "Foreign link at $path." >&2; exit 1; }
+  elif [ -e "$path" ] && [ ! -f "$path" ]; then
+    echo "Unsupported destination at $path." >&2
+    exit 1
+  fi
+}
+
+check_slot "$DEST" "current/$NAME"
+check_slot "$HELPER_DEST" "current/$HELPER_NAME"
+if [ -L "$CURRENT" ]; then
+  previous="$(readlink "$CURRENT")"
+  [[ "$previous" =~ ^versions/(release|legacy)\.[a-zA-Z0-9]+$ ]] &&
+    [ -d "$INSTALL_DIR/$previous" ] && [ ! -L "$INSTALL_DIR/$previous" ] ||
+    { echo "Unrecognized activation link at $CURRENT." >&2; exit 1; }
+  for member in "$NAME" "$HELPER_NAME"; do
+    path="$INSTALL_DIR/$member"
+    if [ -f "$path" ] && [ ! -L "$path" ]; then
+      cmp -s "$path" "$INSTALL_DIR/$previous/$member" ||
+        { echo "Foreign file at $path." >&2; exit 1; }
+    fi
+  done
+elif [ -e "$CURRENT" ]; then
+  echo "Foreign entry at $CURRENT." >&2
   exit 1
 fi
+[ ! -L "$VERSIONS" ] || { echo "Foreign link at $VERSIONS." >&2; exit 1; }
 
-# The symlink is repaired even on the up-to-date path: a rerun after a
-# deleted link restores it without redownloading the binary.
-ensure_link || exit 1
-
-if [ -f "$DEST" ] && [ -x "$DEST" ]; then
-  INSTALLED="$(HASH "$DEST" 2>/dev/null | cut -d' ' -f1 || true)"
-  if [ "$INSTALLED" = "$EXPECTED" ]; then
-    HELPER_CURRENT=1
-    if [ -n "$HELPER_SHA" ]; then
-      HELPER_HASH="$(HASH "$HELPER_DEST" 2>/dev/null | cut -d' ' -f1 || true)"
-      [ "$HELPER_HASH" = "$HELPER_SHA" ] || HELPER_CURRENT=0
-    fi
-    if [ "$HELPER_CURRENT" = 1 ]; then
-      echo "tret is already up to date at $DEST (release $TAG)."
-      exit 0
-    fi
+if [ -f "$DEST" ] && [ -x "$DEST" ] && [ "$(HASH "$DEST" | cut -d' ' -f1)" = "$EXPECTED" ]; then
+  if { [ -z "$HELPER_SHA" ] && [ ! -e "$HELPER_DEST" ]; } ||
+     { [ -n "$HELPER_SHA" ] && [ -x "$HELPER_DEST" ] && [ "$(HASH "$HELPER_DEST" | cut -d' ' -f1)" = "$HELPER_SHA" ]; }; then
+    ensure_link || exit 1
+    echo "tret is already up to date at $DEST (release $TAG)."
+    exit 0
   fi
 fi
 
-curl -fsSL "$BASE/$ARCHIVE" -o "$TMP/$ARCHIVE"
+archive_sha="$(asset_sha "$ARCHIVE")"
+[ -n "$archive_sha" ] || { echo "No checksum entry for $ARCHIVE." >&2; exit 1; }
+download 268435456 "$BASE/$ARCHIVE" "$TMP/$ARCHIVE"
+[ "$(HASH "$TMP/$ARCHIVE" | cut -d' ' -f1)" = "$archive_sha" ] ||
+  { echo "Archive checksum failed for $ARCHIVE." >&2; exit 1; }
+members="$(tar -tzf "$TMP/$ARCHIVE" | LC_ALL=C sort)"
+expected_members="$NAME"
+[ -z "$HELPER_SHA" ] || expected_members="$(printf '%s\n%s' "$NAME" "$HELPER_NAME")"
+[ "$members" = "$expected_members" ] || { echo "Unexpected archive members." >&2; exit 1; }
+tar -tvzf "$TMP/$ARCHIVE" | awk 'substr($0, 1, 1) != "-" { exit 1 }'
+mkdir -p "$VERSIONS"
+release="$(mktemp -d "$VERSIONS/release.XXXXXXXX")"
 
-# Fail closed on a corrupted download: verify only this platform's archive
-# line, so a manifest that also lists the other targets still checks cleanly.
-(cd "$TMP" && grep " $ARCHIVE\$" checksums.txt | HASH -c -)
+extract_verified() (
+  local member="$1" expected="$2"
+  ulimit -S -f 262144
+  tar -xOzf "$TMP/$ARCHIVE" "$member" >"$release/$member"
+  [ "$(HASH "$release/$member" | cut -d' ' -f1)" = "$expected" ]
+  chmod 755 "$release/$member"
+)
+extract_verified "$NAME" "$EXPECTED"
+[ -z "$HELPER_SHA" ] || extract_verified "$HELPER_NAME" "$HELPER_SHA"
+ensure_link || exit 1
 
-# Extract the archive, then write each file to a temp name in the target
-# directory and rename, so an interrupted install never leaves a truncated
-# file behind. The fanotify helper is installed only when the release ships
-# one for this platform; older releases simply have no helper.
-mkdir -p "$TMP/extract"
-tar -xzf "$TMP/$ARCHIVE" -C "$TMP/extract"
-install -m 755 "$TMP/extract/$NAME" "$DEST.tmp" && mv -f "$DEST.tmp" "$DEST"
-if [ -n "$HELPER_SHA" ]; then
-  install -m 755 "$TMP/extract/$HELPER_NAME" "$HELPER_DEST.tmp" && mv -f "$HELPER_DEST.tmp" "$HELPER_DEST"
+publish_link() {
+  local target="$1" path="$2"
+  local stage
+  stage="$(mktemp -d "$INSTALL_DIR/.activation.XXXXXXXX")"
+  ln -s "$target" "$stage/link"
+  if [ "$OS" = "darwin" ]; then
+    mv -fh "$stage/link" "$path"
+  else
+    mv -fT "$stage/link" "$path"
+  fi
+  rmdir "$stage"
+}
+
+if [ ! -L "$CURRENT" ] && { [ -f "$DEST" ] || [ -f "$HELPER_DEST" ]; }; then
+  legacy="$(mktemp -d "$VERSIONS/legacy.XXXXXXXX")"
+  [ ! -f "$DEST" ] || cp -p "$DEST" "$legacy/$NAME"
+  [ ! -f "$HELPER_DEST" ] || cp -p "$HELPER_DEST" "$legacy/$HELPER_NAME"
+  publish_link "versions/${legacy##*/}" "$CURRENT"
 fi
+
+[ -L "$DEST" ] || publish_link "current/$NAME" "$DEST"
+if [ -n "$HELPER_SHA" ] || [ -f "$HELPER_DEST" ]; then
+  [ -L "$HELPER_DEST" ] || publish_link "current/$HELPER_NAME" "$HELPER_DEST"
+fi
+publish_link "versions/${release##*/}" "$CURRENT"
 
 # Say what '$NAME' actually resolves to now, so the closing hints are truthful.
 RESOLVED="$(command -v "$NAME" || true)"

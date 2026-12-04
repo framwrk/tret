@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -101,3 +101,38 @@ test.skipIf(Bun.which("python3") === null).each(["owned", "foreign", "dangling"]
     }
   },
 );
+
+test.skipIf(Bun.which("python3") === null)("uninstall preserves a substituted file beside a versioned release", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tret-self-uninstall-"));
+  homes.push(home);
+  const bin = join(home, ".tret", "bin");
+  const active = join(bin, "versions", "release.fixture");
+  mkdirSync(active, { recursive: true });
+  writeFileSync(join(active, "tret"), "release");
+  writeFileSync(join(bin, "tret"), "foreign");
+  symlinkSync("versions/release.fixture", join(bin, "current"));
+
+  await confirmUninstall(home);
+
+  expect(readFileSync(join(bin, "tret"), "utf8")).toBe("foreign");
+  expect(readFileSync(join(active, "tret"), "utf8")).toBe("release");
+  expect(() => lstatSync(join(bin, "current"))).toThrow();
+  const retry = Bun.spawn(["bash", script], { env: { ...process.env, HOME: home }, stdin: "ignore", stdout: "pipe" });
+  expect(await retry.exited).toBe(0);
+  expect(await new Response(retry.stdout).text()).toContain("No recognized tret installation");
+  expect(readFileSync(join(bin, "tret"), "utf8")).toBe("foreign");
+});
+
+test("uninstall rejects an aliased installation directory", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tret-self-uninstall-"));
+  homes.push(home);
+  mkdirSync(join(home, "other", "bin"), { recursive: true });
+  const binary = join(home, "other", "bin", "tret");
+  writeFileSync(binary, "foreign");
+  symlinkSync(join(home, "other"), join(home, ".tret"));
+
+  const proc = Bun.spawn(["bash", script], { env: { ...process.env, HOME: home }, stderr: "pipe" });
+  expect(await proc.exited).toBe(1);
+  expect(await new Response(proc.stderr).text()).toContain("aliased installation directory");
+  expect(readFileSync(binary, "utf8")).toBe("foreign");
+});

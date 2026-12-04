@@ -43,35 +43,39 @@ for target in "${TARGETS[@]}"; do
   done
 done
 
-# The manifest and the published files must agree in both directions: a file with
-# no entry would ship unverified, and an entry with no file would name an asset
-# the release does not carry.
-while read -r digest name; do
-  [ -n "$digest" ] && [ -n "$name" ] || fail "malformed checksum line: $digest $name"
-  [ -f "$DIST/$name" ] || fail "checksums.txt lists missing file: $name"
+allowed=()
+for target in "${TARGETS[@]}"; do
+  allowed+=("tret-$target" "tret-$target.tar.gz")
+  case "$target" in linux-*) allowed+=("tret-fanotify-$target");; esac
+done
+while read -r digest name extra; do
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] && [ -z "$extra" ] || fail "malformed checksum line"
+  match=0
+  for asset in "${allowed[@]}"; do [ "$asset" != "$name" ] || match=1; done
+  [ "$match" = 1 ] || fail "unexpected checksum asset: $name"
 done <"$DIST/checksums.txt"
 
-for file in "$DIST"/tret-*; do
-  name="${file##*/}"
-  expected="$(grep " $name\$" "$DIST/checksums.txt" | cut -d' ' -f1 || true)"
-  [ -n "$expected" ] || fail "checksums.txt has no entry for $name"
+for name in "${allowed[@]}"; do
+  file="$DIST/$name"
+  [ ! -L "$file" ] || fail "asset is a symbolic link: $name"
+  expected="$(awk -v asset="$name" '$2 == asset { print $1 }' "$DIST/checksums.txt")"
   actual="$(HASH "$file" | cut -d' ' -f1)"
-  [ "$expected" = "$actual" ] || fail "checksum mismatch for $name"
+  [ "$expected" = "$actual" ] || fail "missing, duplicate, or mismatched checksum for $name"
 done
 
-# install.sh extracts these members from the archive by name; an archive that
-# lacks one installs a partial tool even though every published file is intact.
 for target in "${TARGETS[@]}"; do
-  os="${target%-*}"
   archive="$DIST/tret-$target.tar.gz"
-  members="$(tar -tzf "$archive" | sed 's#^\./##')" ||
-    fail "unreadable archive: tret-$target.tar.gz"
-  printf '%s\n' "$members" | grep -qx "tret" ||
-    fail "tret-$target.tar.gz does not contain tret"
-  if [ "$os" = "linux" ]; then
-    printf '%s\n' "$members" | grep -qx "tret-fanotify" ||
-      fail "tret-$target.tar.gz does not contain tret-fanotify"
-  fi
+  members="$(tar -tzf "$archive" | LC_ALL=C sort)" || fail "unreadable archive: $target"
+  expected_members="tret"
+  case "$target" in linux-*) expected_members="$(printf '%s\n%s' tret tret-fanotify)";; esac
+  [ "$members" = "$expected_members" ] || fail "unexpected archive members: $target"
+  tar -tvzf "$archive" | awk 'substr($0, 1, 1) != "-" { exit 1 }' || fail "non-regular archive member: $target"
+  for member in $expected_members; do
+    raw="$DIST/$member-$target"
+    expected="$(HASH "$raw" | cut -d' ' -f1)"
+    actual="$(tar -xOzf "$archive" "$member" | HASH | cut -d' ' -f1)"
+    [ "$actual" = "$expected" ] || fail "archive and raw asset differ: $member-$target"
+  done
 done
 
 echo "verify-release.sh: OK - all ${#TARGETS[@]} targets and their checksums verified in $DIST"

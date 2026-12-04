@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DIST="$ROOT/dist"
+DIST="${TRET_DIST_DIR:-$ROOT/dist}"
 
 case "$(uname -s)" in
   Darwin) OS="darwin" ;;
@@ -59,6 +59,7 @@ url=""
 while [ "\$#" -gt 0 ]; do
   case "\$1" in
     -o) out="\$2"; shift 2 ;;
+    --connect-timeout|--max-time|--max-filesize) shift 2 ;;
     -*) shift ;;
     *) url="\$1"; shift ;;
   esac
@@ -122,6 +123,20 @@ fi
 # uses - and still reports the release version afterward.
 printf 'stale binary' >"$FAKE_HOME/.tret/bin/tret"
 chmod +x "$FAKE_HOME/.tret/bin/tret"
+ORIGINAL_POINTER="$(readlink "$FAKE_HOME/.tret/bin/current")"
+REAL_MV="$(command -v mv)"
+cat >"$SHIM/mv" <<SHIM_EOF
+#!/usr/bin/env bash
+if [ "\${TRET_FIXTURE_FAIL_ACTIVATION:-}" = 1 ] && [ "\${!#}" = "$FAKE_HOME/.tret/bin/current" ]; then exit 27; fi
+exec "$REAL_MV" "\$@"
+SHIM_EOF
+chmod +x "$SHIM/mv"
+if TRET_FIXTURE_FAIL_ACTIVATION=1 run_install >/dev/null 2>&1; then fail "failed activation reported success"; fi
+[ "$(readlink "$FAKE_HOME/.tret/bin/current")" = "$ORIGINAL_POINTER" ] || fail "failed activation moved the release pointer"
+[ "$(cat "$FAKE_HOME/.tret/bin/tret")" = "stale binary" ] || fail "failed activation changed the prior binary"
+if [ -n "$HELPER_SHA" ]; then
+  [ "$(HASH "$FAKE_HOME/.tret/bin/tret-fanotify" | cut -d' ' -f1)" = "$HELPER_SHA" ] || fail "failed activation changed the prior helper"
+fi
 run_install >/dev/null
 EXPECTED_SHA="$(grep " $BINARY\$" "$RELEASE/checksums.txt" | cut -d' ' -f1)"
 UPDATED_SHA="$(HASH "$FAKE_HOME/.tret/bin/tret" | cut -d' ' -f1)"

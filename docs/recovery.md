@@ -86,6 +86,10 @@ store access and reconciles supported native steps/postconditions or available
 partial capture evidence. It never runs external code and never blindly overwrites
 a later user edit. Finished action outcomes are not replayed. An interrupted
 replacement's prior cleanup may finish, but its replacement installer is not run.
+An interrupted prepared intent is retained as a receipt without publishing
+its provisional tool record. An application cursor resumes from the next
+action index and validates that its saved outcomes form an ordered prefix.
+
 
 Unfinished manifests and retained native cursors block new mutations. Retained
 objects must be reconciled manually; explicit discard relinquishes the receipt's
