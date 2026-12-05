@@ -114,7 +114,7 @@ switch (command) {
     break;
 
   case "inspect":
-    await inspect(ownArgs[1]);
+    await inspect(ownArgs[1], { all: ownArgs.includes("--all") });
     break;
 
   case "trace":
@@ -200,7 +200,7 @@ function help(): void {
     `\tunclaim <tool> <path>  Drop one record's claim on a path another record also claims, resolving a shared-owner conflict without --force (changes no files)`,
   );
   info(`\tlist              Show the tools Tret is tracking (alias: show)`);
-  info(`\tinspect <tool>    Show what Tret recorded for a tool without changing anything: capture confidence, owned paths, changed files, and what uninstall would do`);
+  info(`\tinspect <tool>    Show what Tret recorded for a tool without changing anything: capture confidence, owned paths, changed files, and what uninstall would do (--all lists every owned path)`);
   info(`\tfind <tool>       Record candidate paths for an installed command; cleanup requires separate approval`);
   info(`\ttrace <tool>      Run a tracked tool in a bounded observation window and append what it writes to the record (asks first; --yes when non-interactive)`);
   info(`\tapprove <tool> <path> --remove|--restore|--revoke  Grant/withdraw one object approval (--yes when noninteractive)`);
@@ -261,6 +261,7 @@ function help(): void {
   info(`\t${SCRIPT_NAME.toLowerCase()} install https://example.com/install.sh --backup --backup-size 524288`);
   info(`\t${SCRIPT_NAME.toLowerCase()} install https://example.com/install.sh --yes --json`);
   info(`\t${SCRIPT_NAME.toLowerCase()} inspect opencode`);
+  info(`\t${SCRIPT_NAME.toLowerCase()} inspect opencode --all`);
   info(`\t${SCRIPT_NAME.toLowerCase()} inspect opencode --json`);
   info(`\t${SCRIPT_NAME.toLowerCase()} trace opencode`);
   info(`\t${SCRIPT_NAME.toLowerCase()} trace opencode --yes --json`);

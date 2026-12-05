@@ -1,11 +1,12 @@
+import type { OwnedEntry, RecordV3 } from "../types";
 import { caseSensitiveForPaths, currentPlatform, processPrivilege } from "../lib/platform";
+import { collapseOwned, recordedKindNeedsAttention, summarizeKinds } from "../lib/owned-tree";
 import { detectManagedInstall, withoutManagedInstallPaths } from "../lib/managed-install";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { findRelated, relatedSearchRoots } from "../lib/related";
 import { CaptureBudget } from "../lib/capture/budget";
 import { EXIT_USAGE } from "../constants";
 import { FileStorage } from "../lib/store";
-import type { RecordV3 } from "../types";
 import { adoptedEntries } from "../lib/adoption";
 import { detectManagedPackage } from "../lib/package-manager";
 import { fail } from "../lib/failure";
@@ -96,8 +97,36 @@ export async function find(name: string | undefined): Promise<void> {
     return;
   }
   log(`recorded ${owned.length} candidate paths for ${name}`);
-  for (const entry of owned) log(`\t${entry.path} (${entry.kind})`);
+  for (const line of formatCandidatePaths(owned, record)) log(line);
   log(`use tret approve ${record.id} <path> --remove to authorize an exact candidate`);
+}
+
+/** Human lines for a find record's candidates, folding fully owned directories into one line. */
+export function formatCandidatePaths(owned: OwnedEntry[], record: RecordV3): string[] {
+  const lines: string[] = [];
+  const groups = collapseOwned(owned, record, recordedKindNeedsAttention);
+  let collapsed = 0;
+  let roots = 0;
+
+  for (const group of groups) {
+    if (group.kind === "single") {
+      lines.push(`\t${group.entry.path} (${group.entry.kind})`);
+      continue;
+    }
+    roots++;
+    const inside = [...group.members, ...group.attention.map((member) => member.entry)];
+    const noun = `${inside.length} candidate ${inside.length === 1 ? "path" : "paths"} inside`;
+    lines.push(`\t${group.root.path} (directory; ${noun}: ${summarizeKinds(inside)})`);
+    for (const member of group.attention) lines.push(`\t\t${member.entry.path} (${member.entry.kind})`);
+    collapsed += group.members.length;
+  }
+
+  if (collapsed > 0) {
+    lines.push(
+      `\t${collapsed} ${collapsed === 1 ? "path" : "paths"} collapsed under ${roots} ${roots === 1 ? "directory" : "directories"}; approvals and cleanup still apply per path; run tret inspect ${record.id} --all to list them`,
+    );
+  }
+  return lines;
 }
 
 function message(error: unknown): string {

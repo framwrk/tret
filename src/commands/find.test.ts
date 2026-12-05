@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { RecordV3 } from "../types";
 import { approveFixtureCandidates } from "../lib/fixtures/approve-candidates";
+import { formatCandidatePaths } from "./find";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -50,6 +52,59 @@ type StoredRecord = {
   capture: { completeness: string; segments: { kind: string }[] };
   owned: { path: string; kind: string; installedHash?: string }[];
 };
+
+describe("formatCandidatePaths", () => {
+  function candidateRecord(owned: RecordV3["owned"]): RecordV3 {
+    return {
+      id: "rec-1",
+      name: "mytool",
+      source: "find",
+      url: "",
+      installedAt: "2026-10-09T00:00:00.000Z",
+      executable: "",
+      scriptSha256: "",
+      capture: { backend: "find", completeness: "heuristic", segments: [] },
+      privilege: "user",
+      caseSensitive: true,
+      owned,
+      mutated: [],
+      deleted: [],
+    };
+  }
+
+  test("collapses a fully owned directory into one line", () => {
+    const owned = [
+      { path: "/h/.pi", kind: "directory" as const },
+      { path: "/h/.pi/one", kind: "file" as const, installedHash: "a".repeat(64) },
+      { path: "/h/.pi/two", kind: "file" as const, installedHash: "b".repeat(64) },
+    ];
+
+    expect(formatCandidatePaths(owned, candidateRecord(owned))).toEqual([
+      "\t/h/.pi (directory; 2 candidate paths inside: 2 files)",
+      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+    ]);
+  });
+
+  test("keeps an unknown candidate under its root instead of folding it into the count", () => {
+    const owned = [
+      { path: "/h/.pi", kind: "directory" as const },
+      { path: "/h/.pi/known", kind: "file" as const, installedHash: "a".repeat(64) },
+      { path: "/h/.pi/known-two", kind: "file" as const, installedHash: "b".repeat(64) },
+      { path: "/h/.pi/special", kind: "unknown" as const },
+    ];
+
+    expect(formatCandidatePaths(owned, candidateRecord(owned))).toEqual([
+      "\t/h/.pi (directory; 3 candidate paths inside: 2 files, 1 unknown)",
+      "\t\t/h/.pi/special (unknown)",
+      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+    ]);
+  });
+
+  test("leaves a single candidate as its own line", () => {
+    const owned = [{ path: "/h/.local/bin/pi", kind: "symlink" as const }];
+    expect(formatCandidatePaths(owned, candidateRecord(owned))).toEqual(["\t/h/.local/bin/pi (symlink)"]);
+  });
+});
 
 describe("find", () => {
   test("adopts an installed command as a fingerprinted v3 record", async () => {

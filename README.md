@@ -46,7 +46,7 @@ curl -fsSL https://tret.framwrk.com/scripts/install.sh | bash
 | `tret uninstall <tool>` (`remove`, `unadd`) | Remove owned files after fingerprint checks                          |
 | `tret unclaim <tool> <path>`                | Drop one record's claim on a shared path without deleting files      |
 | `tret list` (`show`)                        | List tracked tools, capture confidence, and install state            |
-| `tret inspect <tool>`                       | Show the record, owned paths, changes, and planned uninstall actions |
+| `tret inspect <tool>`                       | Show the record, owned paths, changes, and planned uninstall actions; `--all` lists every path |
 | `tret trace <tool>`                         | Run a tracked tool in a capture window and append the segment        |
 | `tret find <tool>`                          | Adopt an already-installed command and fingerprint its files         |
 | `tret forget <tool>`                        | Stop tracking a tool without touching its files                      |
@@ -61,6 +61,7 @@ curl -fsSL https://tret.framwrk.com/scripts/install.sh | bash
 | `--allow-weaker-capture` | `install`, `trace`, `update <tool>` | Separately accept heuristic or no-window observations for this invocation |
 | `--force`                  | `install`, `uninstall`                    | Allow known fingerprint mismatches; shared claims still block cleanup |
 | `--dry-run`                | `uninstall`                               | Preview without changing anything                                         |
+| `--all`                    | `inspect`                                 | List every owned path instead of collapsing fully owned directories       |
 | `--backup`                 | `install`                                 | Store before-images for restore                                           |
 | `--backup-size <bytes>`    | `install`                                 | Per-file before-image limit; requires `--backup`; default 1 MiB           |
 | `--observe <path>`         | `install`                                 | Add an absolute observation root; repeatable                              |
@@ -107,6 +108,11 @@ tret uninstall opencode --approved-only --dry-run
 tret uninstall opencode --approved-only --yes
 tret recover
 ```
+
+Human `inspect`, `trace` and `find` output collapses fully owned directories into one
+summary line; approvals and cleanup still apply to each path, and `tret inspect <tool> --all`
+or `tret inspect <tool> --json` lists every path. A collapsed directory grants no authority
+over its descendants.
 
 - `approve <tool> <path> --remove|--restore` binds one action to the current object,
   its parents and content/link state. It is user authorization, not process proof.

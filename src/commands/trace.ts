@@ -11,6 +11,7 @@ import type { AbsolutePath, CaptureSegment, DeletedEntry, MutatedEntry, OwnedEnt
 import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_USAGE, VERSION } from "../constants";
 import { captureBackendFor, heuristicCaptureBackendFor } from "../lib/capture/current";
 import { claimedByOthers, sharedClaim } from "../lib/uninstall-planner";
+import { collapseOwned, recordedKindNeedsAttention, summarizeKinds } from "../lib/owned-tree";
 import { confirm, log } from "../lib/utilities";
 import { currentPlatform, processPrivilege } from "../lib/platform";
 import { emitJson, isJsonMode } from "../lib/json-output";
@@ -328,7 +329,7 @@ export async function trace(
 
   if (merged.added.owned.length > 0) {
     log("\tnew owned paths");
-    for (const entry of merged.added.owned) log(`\t\t${entry.path} (${entry.kind})`);
+    for (const line of formatAddedOwned(merged.added.owned, merged.record)) log(line);
   }
   if (merged.added.mutated.length > 0) {
     log("\tnew changes");
@@ -354,6 +355,36 @@ export async function trace(
   }
   if (effects.diagnosticsOmitted) log(`\t${effects.diagnosticsOmitted} normalization diagnostics omitted by reporting limits`);
   log(`\tmerged ${addedTotal} new path${addedTotal === 1 ? "" : "s"} into ${record.name}`);
+}
+
+/** Human lines for the paths a trace added, folding fully owned directories into one line. */
+export function formatAddedOwned(added: OwnedEntry[], record: RecordV3): string[] {
+  const lines: string[] = [];
+  const groups = collapseOwned(added, record, recordedKindNeedsAttention);
+  let collapsed = 0;
+  let roots = 0;
+
+  for (const group of groups) {
+    if (group.kind === "single") {
+      lines.push(`\t\t${group.entry.path} (${group.entry.kind})`);
+      continue;
+    }
+    roots++;
+    const inside = [...group.members, ...group.attention.map((member) => member.entry)];
+    const alreadyTracked = group.rootEntry === undefined;
+    const noun = `${inside.length} ${alreadyTracked ? "new " : ""}owned ${inside.length === 1 ? "path" : "paths"} inside`;
+    const state = alreadyTracked ? "directory, already tracked" : "directory";
+    lines.push(`\t\t${group.root.path} (${state}; ${noun}: ${summarizeKinds(inside)})`);
+    for (const member of group.attention) lines.push(`\t\t\t${member.entry.path} (${member.entry.kind})`);
+    collapsed += group.members.length;
+  }
+
+  if (collapsed > 0) {
+    lines.push(
+      `\t\t${collapsed} ${collapsed === 1 ? "path" : "paths"} collapsed under ${roots} ${roots === 1 ? "directory" : "directories"}; approvals and cleanup still apply per path; run tret inspect ${record.id} --all to list them`,
+    );
+  }
+  return lines;
 }
 
 /** One-line coverage summary without the roots list `formatCoverage` includes. */

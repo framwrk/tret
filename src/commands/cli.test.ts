@@ -454,6 +454,20 @@ function writeRecord(home: string): void {
   ]);
 }
 
+describe("inspect --all argument", () => {
+  test("inspect accepts --all while list still rejects it", async () => {
+    const home = makeHome();
+    writeRecords(home, [record()]);
+
+    const accepted = await runCliResult(["inspect", "mytool", "--all"], home);
+    expect(accepted.code).toBe(0);
+
+    const rejected = await runCliResult(["list", "--all"], home);
+    expect(rejected.code).toBe(2);
+    expect(`${rejected.stdout}\n${rejected.stderr}`).toContain("unknown option for list: --all");
+  });
+});
+
 describe("informational output streams", () => {
   test("--version writes the version to a piped stdout without starting a run log", async () => {
     const home = makeHome();
@@ -476,8 +490,25 @@ describe("informational output streams", () => {
       expect(result.stdout).toContain("Commands");
       expect(result.stdout).toContain("tret list");
       expect(result.stdout).toContain("print to stdout even when it is piped");
+      expect(result.stdout).toContain("inspect opencode --all");
       expect(result.stderr).toBe("");
     }
+  });
+
+  test("--json help carries the same inspect --all text as human help", async () => {
+    const human = await runCliResult(["help"], makeHome());
+    const json = await runCliResult(["--json", "help"], makeHome());
+
+    expect(human.code).toBe(0);
+    expect(json.code).toBe(0);
+    expect(json.stderr).toBe("");
+    const document = JSON.parse(json.stdout) as { ok: boolean; command: string; usage: string };
+    expect(document).toMatchObject({ ok: true, command: "help" });
+
+    const humanInspect = human.stdout.split("\n").find((line) => line.includes("inspect <tool>"));
+    expect(humanInspect).toBeDefined();
+    expect(document.usage).toContain(humanInspect!);
+    expect(document.usage).toContain("tret inspect opencode --all");
   });
 
   test("human list writes its table to a piped stdout", async () => {
