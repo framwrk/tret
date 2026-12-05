@@ -2,6 +2,7 @@ import { NativeDirectory, type NodeIdentity, descriptorIdentity, nativeParent } 
 import { filesystemIdentity, sameFilesystemIdentity } from "./filesystem-identity";
 import { protectedCleanupPath, validCleanupApproval } from "./cleanup-authority";
 import type { CleanupApproval } from "./cleanup-authority";
+import type { NativeRestoreSource } from "./restore-source";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 
@@ -17,6 +18,8 @@ export type NativeActionReceipt = {
 
 type NativeActionOptions = {
   approval: CleanupApproval;
+  /** What a restore puts back; `bytes`/`mode` remain shorthand for a regular-file source. */
+  source?: NativeRestoreSource;
   bytes?: Uint8Array;
   mode?: number;
   /** Must persist before returning. A failure stops before the following namespace change. */
@@ -59,8 +62,16 @@ export async function applyNativeAction(options: NativeActionOptions): Promise<N
     throw new Error("native recovery cursor is unsupported or malformed");
   const protectedReason = protectedCleanupPath(expected.path);
   if (protectedReason) throw new Error(`cleanup refused: ${protectedReason}`);
-  if (approval.action === "restore" && options.bytes === undefined) throw new Error("verified restore content is required");
-  if (approval.action === "restore" && expected.node && expected.node.kind !== "file")
+  const source: NativeRestoreSource | undefined =
+    options.source ?? (options.bytes === undefined ? undefined : { kind: "file", bytes: options.bytes, ...(options.mode === undefined ? {} : { mode: options.mode }) });
+  if (approval.action === "restore" && source === undefined) throw new Error("verified restore content is required");
+  if (approval.action === "restore" && source!.kind === "mode") {
+    if (expected.node?.kind !== "file" && expected.node?.kind !== "directory")
+      throw new Error("mode restoration requires the approved file or directory");
+    return applyModeRestore(options, source!.mode);
+  }
+  // A directory is never replaced: its contents would have to move. Only its mode changes in place.
+  if (approval.action === "restore" && expected.node && expected.node.kind !== "file" && expected.node.kind !== "symlink")
     throw new Error("this restoration node type is unsupported");
   const { directory: parent, name } = nativeParent(expected.path);
   let stage: NativeDirectory | undefined;
@@ -127,7 +138,12 @@ export async function applyNativeAction(options: NativeActionOptions): Promise<N
       if (receipt.step === "quarantined") {
         // An uncheckpointed replacement might contain only a short write. Never adopt it.
         if (stage.inspect("replacement")) throw new Error("replacement write has no durable identity; reconcile manually");
-        const replacement = stage.writeExclusive("replacement", options.bytes!, options.mode ?? 0o600);
+        const replacement =
+          source!.kind === "file"
+            ? stage.writeExclusive("replacement", source!.bytes, source!.mode ?? 0o600)
+            : source!.kind === "symlink"
+              ? stage.symlinkExclusive("replacement", source!.target)
+              : stage.createDirectoryWithMode("replacement", source!.mode);
         stage.sync();
         await persist({ step: "replacement-staged", replacement });
       }
@@ -146,9 +162,11 @@ export async function applyNativeAction(options: NativeActionOptions): Promise<N
       }
       if (receipt.step !== "committed") throw new Error("unexpected restoration recovery stage");
       verifyPostcondition();
-      if (stage.inspect("original")) {
+      const original = stage.inspect("original");
+      if (original) {
         verifyCaptured(stage, "original", approval);
-        stage.unlink("original", "file");
+        if (original.kind !== "file" && original.kind !== "symlink") throw new Error("replaced object kind is unsupported");
+        stage.unlink("original", original.kind);
         stage.sync();
       }
     }
@@ -207,12 +225,84 @@ export async function applyNativeAction(options: NativeActionOptions): Promise<N
         !receipt.replacement ||
         !matchesCaptured(actual, receipt.replacement) ||
         !actual ||
-        parent.hash(name, actual) !== new Bun.CryptoHasher("sha256").update(options.bytes!).digest("hex")
+        (source!.kind === "file" &&
+          parent.hash(name, actual) !== new Bun.CryptoHasher("sha256").update(source!.bytes).digest("hex")) ||
+        (source!.kind === "symlink" && parent.linkTarget(name) !== source!.target)
       ) {
         throw new Error("restoration postcondition changed; a newer object was preserved");
       }
     }
   }
+}
+
+/**
+ * Restores permission bits on the approved object without replacing it. The content and identity
+ * are verified first; resume accepts only the approved object in its original or restored mode.
+ */
+async function applyModeRestore(options: NativeActionOptions, mode: number): Promise<NativeActionReceipt> {
+  const { approval, checkpoint } = options;
+  const expected = approval.current;
+  const node = expected.node!;
+  const { directory: parent, name } = nativeParent(expected.path);
+  let receipt: NativeActionReceipt = options.resume ?? {
+    version: 1,
+    path: expected.path,
+    stageName: `.tret-stage-${randomUUID()}`,
+    step: "prepared",
+  };
+  const persist = async (change: Partial<NativeActionReceipt>) => {
+    const next = { ...receipt, ...change };
+    await checkpoint(next);
+    receipt = next;
+  };
+  const sameObject = (actual: NodeIdentity | undefined) =>
+    !!actual && (["dev", "ino", "kind", "uid", "gid"] as const).every((key) => actual[key] === node[key]);
+  try {
+    if (receipt.path !== expected.path || !/^\.tret-stage-[0-9a-f-]{36}$/.test(receipt.stageName))
+      throw new Error("invalid native recovery cursor");
+    verifyModeParent(parent, approval);
+    if (receipt.step === "retained") throw new Error("retained objects require manual reconciliation");
+    const actual = parent.inspect(name);
+    if (!sameObject(actual)) throw new Error("approved object changed; the current object was preserved");
+    if (receipt.step === "prepared" && !options.resume) {
+      verifyCaptured(parent, name, approval, true);
+      await persist({});
+    }
+    if (receipt.step === "prepared") {
+      if (actual!.mode !== node.mode && actual!.mode !== mode) throw new Error("approved object mode changed");
+      if (node.kind === "file" && parent.hash(name, actual!) !== expected.hash) throw new Error("approved file content changed");
+      verifyModeParent(parent, approval);
+      parent.chmodExact(name, node, mode);
+      await persist({ step: "committed" });
+    }
+    if (receipt.step !== "committed" && receipt.step !== "finished") throw new Error("unexpected mode recovery stage");
+    const restored = parent.inspect(name);
+    if (!sameObject(restored) || restored!.mode !== mode)
+      throw new Error("restoration postcondition changed; a newer object was preserved");
+    if (receipt.step !== "finished") await persist({ step: "finished" });
+    return receipt;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    try {
+      if (receipt.step !== "finished") await persist({ step: "retained", reason });
+    } catch {
+      /* Last durable cursor remains authoritative. */
+    }
+    throw new Error(reason, { cause: error });
+  } finally {
+    parent.close();
+  }
+}
+
+function verifyModeParent(parent: NativeDirectory, approval: CleanupApproval): void {
+  const expected = approval.current;
+  const currentParent = descriptorIdentity(parent.fd);
+  const ancestors = { ...expected.ancestors };
+  delete ancestors[expected.path];
+  if (!(["dev", "ino", "kind", "mode", "uid", "gid"] as const).every((key) => currentParent[key] === expected.parent[key]))
+    throw new Error("approved parent directory changed");
+  if (!sameFilesystemIdentity(ancestors, filesystemIdentity(dirname(expected.path))))
+    throw new Error("ancestor namespace changed during application; the new namespace was preserved");
 }
 
 export function validNativeReceipt(value: unknown): value is NativeActionReceipt {

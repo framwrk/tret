@@ -19,6 +19,7 @@ import { currentOperationToken } from "./operation-lease";
 import { isV3Record } from "./records";
 import { randomUUID } from "node:crypto";
 import { referencedBlobs } from "./storage";
+import { restoreSourceOf } from "./restore-source";
 import { validCaptureDiagnostics } from "./capture/diagnostics";
 import { validCleanupApproval } from "./cleanup-authority";
 import { validJournalEvents } from "./capture/journal-validation";
@@ -448,11 +449,7 @@ function validApplication(application: NonNullable<DurableOperation["application
       if (action.action === "detected") return action.kind === "mutated" || action.kind === "deleted";
       if (action.action !== "remove" && action.action !== "restore") return false;
       if (!validCleanupApproval(action.approval, action.path) || action.approval.action !== action.action) return false;
-      return (
-        action.action !== "restore" ||
-        (HASH.test(action.beforeBlob) &&
-          (action.mode === undefined || (Number.isInteger(action.mode) && action.mode >= 0 && action.mode <= 0o777)))
-      );
+      return action.action !== "restore" || restoreSourceOf(action) !== undefined;
     })
   )
     return false;

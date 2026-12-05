@@ -113,7 +113,7 @@ test("both backends keep metadata while excluding credential bytes and private-s
   const linux = await captureBaseline(selected, { home, backups });
   const mac = await new MacosHeuristicCaptureBackend({ home }).start({ pid: process.pid, privilege: "user", roots: selected, backups });
   for (const captured of [linux.beforeImages, mac.beforeImages]) {
-    expect([...(captured?.values() ?? [])].map((bytes) => new TextDecoder().decode(bytes))).toEqual(["allowed"]);
+    expect([...(captured?.values() ?? [])].map((bytes) => new TextDecoder().decode(bytes as Uint8Array))).toEqual(["allowed"]);
   }
   expect(linux.baseline.state(aliasRoots[0]!)).toBe("present");
   expect(mac.baseline?.find((entry) => entry.path === aliasRoots[0])).toMatchObject({ presence: "present" });

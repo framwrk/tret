@@ -147,18 +147,30 @@ requires known window-start absence or a prior observed creation in the window. 
 overwritten destination. `RENAME_EXCHANGE` retains both names and their separate
 window-start facts; it does not imply that the source disappeared.
 
-Whiteout/unknown flags, directory lineage, a surviving ordinary source (including
+Whiteout/unknown flags, directory lineage without the evidence described below, a surviving ordinary source (including
 a hard-link no-op), and renames crossing observation/exclusion boundaries remain
 uncertain. Only safely included endpoints become effects; outside, excluded and
 private endpoints are not inspected for content or made cleanup candidates.
 Known descendants of an uncertain directory remain detect-only observations,
-without inventing an inventory or creation proof. Final sampling can prove absence
+without inventing an inventory or creation proof.
+
+An ordinary directory rename can carry descendant lineage. The source must be a
+directory created in the window, an earlier lineage move, or a window-start
+directory whose whole subtree was enumerated by the baseline with no unknown,
+excluded or pruned entry. Each tracked descendant then moves with its window-start
+state. Its old name keeps that state and any before-image as a removal, and its new
+name becomes a candidate. A successful directory rename proves every destination
+descendant name was absent at the operation; it does not prove the destination
+directory itself was absent unless `RENAME_NOREPLACE` succeeded. Descendants
+removed or moved away earlier in the window are not revived. Chains of moves
+compose, and an intermediate name without absence proof stays a detect-only
+removal. Exchange, unknown flags, boundary crossings, live prefix checkpoints and
+any overlap with an earlier uncertain move keep the uncertain behavior. Final sampling can prove absence
 at close, not the history of an unobserved interval. These losses reduce coverage
 and are retained in bounded normalization explanations. Symlink metadata without
 a captured prior target stays unknown. Case-only renames on case-insensitive capture are retained for manual
 reconciliation. Captured directory descendants and final readings stay visible as named
-observations. Complete subtree lineage and historical alias reconstruction
-remain open.
+observations. Historical alias reconstruction remains open.
 
 Linux reconstruction resolves existing parent components through libc and checks
 that the kernel names the same object, before inspecting the final component.
@@ -279,7 +291,7 @@ Over-budget, changing and unreadable content stays unavailable, with visible los
 ## Explicit authority and receipts
 
 V4 normalization gives legacy records no approvals. `approve` binds one remove or
-regular-file restore to the current object, parent chain and content/link state;
+supported restore to the current object, parent chain and content/link state;
 this is user authorization, not process attribution. Default cleanup preflights all
 recorded effects. `--approved-only` explicitly selects an approved subset and keeps
 other effects/scopes visible and tracked after the executable is gone. Protected
@@ -305,8 +317,8 @@ and [recovery](recovery.md) for commands, supported scope and current limits.
 
 Strace keeps bounded partial live prefixes; snapshot-only capture keeps its baseline
 until close. Prefixes grant no cleanup approval and never prove a complete interval.
-The safety plan still requires the broader interruption/lifecycle matrix, complete rename semantics,
-verified delegation, richer precise restoration,
-and native acceptance/release gates. Until these are implemented and verified,
+The safety plan still requires the broader interruption/lifecycle matrix,
+historical alias reconstruction, verified delegation, ownership/ACL/xattr restoration,
+precise shell edit reversal, live service inventory and a broader fixture corpus. Until these are implemented and verified,
 heuristic fingerprints and a successful uninstall are not proof that every effect
 belonged to the installer or that an installation was fully reversed.

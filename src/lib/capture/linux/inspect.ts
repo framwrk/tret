@@ -1,7 +1,7 @@
 import type { AbsolutePath, OwnedKind } from "../../../types";
+import { type BeforeImage, discardStagedBeforeImages, hashBoundedContent, privateCaptureRoot, readBackupContent, stageBackupContent } from "../content";
 import { CaptureBudget, CaptureBudgetError } from "../budget";
 import { basename, dirname, join } from "node:path";
-import { hashBoundedContent, privateCaptureRoot, readBackupContent } from "../content";
 import { linuxObservationExcluded, normalizeAbsolutePath } from "./paths";
 import { lstat, opendir, readlink } from "node:fs/promises";
 import type { BackupPolicy } from "../normalize";
@@ -165,6 +165,8 @@ export interface Baseline {
   readonly diagnostics?: readonly string[];
   paths?(): Iterable<AbsolutePath>;
   state?(path: AbsolutePath): "present" | "absent" | "unknown";
+  /** Whether the walk enumerated every descendant of this directory, with no unknown or excluded entry. */
+  subtreeComplete?(path: AbsolutePath): boolean;
   /** Whether the path existed before the window started. */
   existed(path: AbsolutePath): boolean;
   /** The node kind known before the window, when the path existed. */
@@ -196,6 +198,18 @@ export class MemoryBaseline implements Baseline {
 
   state(path: string): "present" | "absent" | "unknown" {
     return scanPresence(path, this.entries, { completeDirectories: this.completed, absentRoots: this.absentRoots, unknownPaths: this.uncertain, excludedPaths: this.excluded });
+  }
+  subtreeComplete(path: string): boolean {
+    if (this.kind(path) !== "directory" || !this.completed.has(path)) return false;
+    const prefix = path === "/" ? "/" : `${path}/`;
+    const inside = (candidate: string) => candidate.startsWith(prefix);
+    for (const candidate of [...this.uncertain, ...this.excluded]) if (inside(candidate)) return false;
+    for (const [candidate, entry] of this.entries) {
+      if (!inside(candidate)) continue;
+      const kind = typeof entry === "string" ? entry : kindOf(entry);
+      if (kind === "unknown" || (kind === "directory" && !this.completed.has(candidate))) return false;
+    }
+    return true;
   }
   missing(path: string): void { this.absentRoots.add(path); }
   exclude(path: string): void { this.excluded.add(path); }
@@ -252,13 +266,15 @@ export type BaselineOptions = {
   inspector?: FsInspector;
   /** Reads a file's bytes for a before-image; injected in tests. Defaults to the real filesystem. */
   read?: (path: AbsolutePath, options?: ContentReadOptions) => Promise<Uint8Array | undefined>;
+  /** Private blob staging; when set and no reader is injected, before-images stream to disk. */
+  staging?: AbsolutePath;
 };
 
 /** The baseline plus any before-image bytes the walk read for it. */
 export type CapturedBaseline = {
   baseline: MemoryBaseline;
   /** Pre-window content keyed by its sha256 content address (the blob id); empty unless backups are enabled. */
-  beforeImages: Map<BlobId, Uint8Array>;
+  beforeImages: Map<BlobId, BeforeImage>;
 };
 
 /**
@@ -276,7 +292,7 @@ export async function captureBaseline(roots: AbsolutePath[], options: BaselineOp
   budget.ensurePhase();
   const inspector = options.inspector ?? new RealFsInspector({ budget });
   const baseline = new MemoryBaseline();
-  const beforeImages = new Map<BlobId, Uint8Array>();
+  const beforeImages = new Map<BlobId, BeforeImage>();
   const visited = new Set<AbsolutePath>();
   const outsideScope = linuxObservationExcluded(roots, options.home);
   const privateState = privateStateFilter(options.home);
@@ -284,7 +300,7 @@ export async function captureBaseline(roots: AbsolutePath[], options: BaselineOp
   const backups = options.backups;
   const backup: BackupCapture | undefined =
     backups?.enabled === true
-      ? { sizeLimitBytes: backups.sizeLimitBytes, read: options.read, images: beforeImages, budget, privateState }
+      ? { sizeLimitBytes: backups.sizeLimitBytes, read: options.read, staging: options.staging, images: beforeImages, budget, privateState }
       : undefined;
 
   for (const root of [...new Set(roots)].sort((a, b) => b.length - a.length || a.localeCompare(b))) {
@@ -297,7 +313,7 @@ export async function captureBaseline(roots: AbsolutePath[], options: BaselineOp
     if (info.kind === "file" && backup !== undefined) {
       visited.add(root);
       await recordFile(root, info, baseline, backup);
-    } else if (info.kind === "symlink") {
+    } else if (info.kind === "symlink" || info.kind === "directory") {
       baseline.setNode(root, info);
     } else {
       baseline.set(root, kindOf(info));
@@ -315,8 +331,9 @@ type BackupCapture = {
   budget: CaptureBudget;
   sizeLimitBytes: number;
   read?: (path: AbsolutePath, options?: ContentReadOptions) => Promise<Uint8Array | undefined>;
+  staging?: AbsolutePath;
   privateState: (path: string) => boolean;
-  images: Map<BlobId, Uint8Array>;
+  images: Map<BlobId, BeforeImage>;
 };
 
 async function walk(
@@ -343,7 +360,10 @@ async function walk(
     if (excluded(path)) { baseline.exclude(path); continue; }
     budget.inspect(path);
     if (entry.isDirectory()) {
-      baseline.set(path, "directory");
+      // Permission bits let an empty removed directory be recreated; they are metadata, not content.
+      const info = await inspector.inspect(path, { hash: false });
+      if (info.kind === "directory") baseline.setNode(path, info);
+      else baseline.set(path, "directory");
       // Record excluded directories but never descend, so shared churn trees cost one entry and no
       // before-image reads. An explicit root nested below this directory can still be walked separately.
       if (!isExcludedDirName(entry.name)) await walk(path, baseline, inspector, backup, visited, excluded, budget, depth + 1);
@@ -383,6 +403,18 @@ async function recordFile(path: AbsolutePath, info: NodeInfo, baseline: MemoryBa
     info.size > backup.sizeLimitBytes
   ) {
     baseline.set(path, kindOf(info));
+    return;
+  }
+  if (backup.staging !== undefined && backup.read === undefined) {
+    const staged = await stageBackupContent(path, { budget: backup.budget, maxBytes: Math.min(backup.sizeLimitBytes, backup.budget.limits.maxBlobBytes) }, backup.staging, backup.privateState);
+    if (staged === undefined || staged.size > backup.sizeLimitBytes || !backup.budget.tryConsume("hashBytes", staged.size)) {
+      if (staged) discardStagedBeforeImages([staged]);
+      baseline.set(path, "file");
+      return;
+    }
+    if (backup.images.has(staged.id)) discardStagedBeforeImages([staged]);
+    else backup.images.set(staged.id, staged);
+    baseline.setNode(path, { kind: "file", hash: staged.id, size: info.size, mode: info.mode, mtimeMs: info.mtimeMs });
     return;
   }
   const used = backup.budget.used.backupBytes;

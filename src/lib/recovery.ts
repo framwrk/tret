@@ -6,6 +6,7 @@ import type { RecordV3 } from "../types";
 import { applyNativeAction } from "./native-action";
 import { buildCleanupPlan } from "./cleanup-plan";
 import { cleanupClaimChecker } from "./delegated-removal";
+import { nativeRestoreSource } from "./restore-source";
 import { normalizationDetails } from "./capture/diagnostics";
 import { normalizeJournal } from "./journal/normalize";
 import { reduceRecordForRetry } from "./removal";
@@ -174,16 +175,15 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
           if (!fresh.actions.some((candidate) => candidate.path === action.path && candidate.action === action.action))
             throw new Error(`recovery preflight changed: ${action.path}`);
         }
-        const bytes = action.action === "restore" ? await storage.getBlob(action.beforeBlob) : undefined;
-        if (
-          action.action === "restore" &&
-          (!bytes || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== action.beforeBlob)
-        )
+        let source;
+        try {
+          source = action.action === "restore" ? await nativeRestoreSource(action, (blob) => storage.getBlob(blob)) : undefined;
+        } catch {
           throw new Error("recovery before-image is unavailable");
+        }
         await applyNativeAction({
           approval: action.approval,
-          bytes,
-          mode: action.action === "restore" ? action.mode : undefined,
+          source,
           resume: cursor,
           checkpoint: async (receipt) => {
             operation = storage.operations.checkpoint(operation, {

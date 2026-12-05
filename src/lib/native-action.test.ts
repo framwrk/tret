@@ -4,9 +4,12 @@ import { afterEach, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statSync,
@@ -227,3 +230,105 @@ test.skipIf(process.platform !== "linux" || !existsSync("/dev/shm"))(
     expect(readFileSync(join(root, "old-parent", "file"), "utf8")).toBe("approved");
   },
 );
+
+test("a removed symlink and an empty directory are recreated from recorded metadata", async () => {
+  const root = fixture();
+  const link = join(root, "link");
+  const directory = join(root, "dir");
+  const steps: string[] = [];
+  await applyNativeAction({
+    approval: approval(link, "restore"),
+    source: { kind: "symlink", target: "../elsewhere/tool" },
+    checkpoint: async (receipt) => {
+      steps.push(receipt.step);
+    },
+  });
+  expect(readlinkSync(link)).toBe("../elsewhere/tool");
+  expect(steps).toEqual(["prepared", "staged", "quarantined", "replacement-staged", "committed", "finished"]);
+  await applyNativeAction({
+    approval: approval(directory, "restore"),
+    source: { kind: "directory", mode: 0o751 },
+    checkpoint: async () => {},
+  });
+  expect(statSync(directory).isDirectory()).toBe(true);
+  expect(statSync(directory).mode & 0o7777).toBe(0o751);
+  expect(readdirSync(root).sort()).toEqual(["dir", "link"]);
+});
+
+test("a node-type replacement restores the original kind and removes only the approved object", async () => {
+  const root = fixture();
+  const path = join(root, "conf");
+  symlinkSync("/installed/target", path);
+  await applyNativeAction({
+    approval: approval(path, "restore"),
+    source: { kind: "file", bytes: new TextEncoder().encode("before"), mode: 0o600 },
+    checkpoint: async () => {},
+  });
+  expect(lstatSync(path).isFile()).toBe(true);
+  expect(readFileSync(path, "utf8")).toBe("before");
+  writeFileSync(path, "installed file");
+  await applyNativeAction({
+    approval: approval(path, "restore"),
+    source: { kind: "symlink", target: "/original/target" },
+    checkpoint: async () => {},
+  });
+  expect(readlinkSync(path)).toBe("/original/target");
+  expect(readdirSync(root)).toEqual(["conf"]);
+});
+
+test("a directory is never replaced; only its mode is restored in place", async () => {
+  const root = fixture();
+  const path = join(root, "dir");
+  mkdirSync(path);
+  writeFileSync(join(path, "user-data"), "keep");
+  chmodSync(path, 0o777);
+  await expect(
+    applyNativeAction({ approval: approval(path, "restore"), source: { kind: "symlink", target: "/x" }, checkpoint: async () => {} }),
+  ).rejects.toThrow("unsupported");
+  const { ino } = statSync(path);
+  const steps: string[] = [];
+  await applyNativeAction({
+    approval: approval(path, "restore"),
+    source: { kind: "mode", mode: 0o700 },
+    checkpoint: async (receipt) => {
+      steps.push(receipt.step);
+    },
+  });
+  expect(statSync(path).mode & 0o7777).toBe(0o700);
+  expect(statSync(path).ino).toBe(ino);
+  expect(readFileSync(join(path, "user-data"), "utf8")).toBe("keep");
+  expect(steps).toEqual(["prepared", "committed", "finished"]);
+});
+
+test("a mode restore refuses changed content and resumes idempotently after the change", async () => {
+  const root = fixture();
+  const path = join(root, "script");
+  writeFileSync(path, "same");
+  chmodSync(path, 0o755);
+  const selected = approval(path, "restore");
+  let cursor: NativeActionReceipt | undefined;
+  const originalChmod = NativeDirectory.prototype.chmodExact;
+  NativeDirectory.prototype.chmodExact = function (name, expected, mode) {
+    const changed = originalChmod.call(this, name, expected, mode);
+    throw Object.assign(new Error("simulated crash after chmod"), { changed });
+  };
+  try {
+    await expect(
+      applyNativeAction({ approval: selected, source: { kind: "mode", mode: 0o644 }, checkpoint: async (receipt) => {
+        if (receipt.step === "prepared") cursor = receipt;
+      } }),
+    ).rejects.toThrow("simulated crash");
+  } finally {
+    NativeDirectory.prototype.chmodExact = originalChmod;
+  }
+  expect(statSync(path).mode & 0o7777).toBe(0o644);
+  await applyNativeAction({ approval: selected, source: { kind: "mode", mode: 0o644 }, resume: cursor, checkpoint: async () => {} });
+  expect(statSync(path).mode & 0o7777).toBe(0o644);
+  chmodSync(path, 0o755);
+  writeFileSync(path, "edited");
+  await expect(
+    applyNativeAction({ approval: selected, source: { kind: "mode", mode: 0o644 }, checkpoint: async () => {} }),
+  ).rejects.toThrow();
+  expect(statSync(path).mode & 0o7777).toBe(0o755);
+  expect(readFileSync(path, "utf8")).toBe("edited");
+});

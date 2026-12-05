@@ -335,11 +335,14 @@ export async function install(
     operation = storage.operations.checkpoint(operation, { stage: "running", unknownSince: new Date().toISOString() });
   };
   let window: InstallWindow;
+  // Before-images stream into private blob staging; every one the installer relies on is published
+  // before it runs, so anything still staged afterwards belongs to an abandoned attempt.
+  const staging = backups.enabled ? storage.beforeImageStaging() : undefined;
   try {
     window = await observeInstall(script, scriptArgs, options, backups, roots, capturePlan, beforeRun, async (journal, observedAt) => {
       operation = storage.operations.checkpoint(operation, { stage: "running", checkpointAt: observedAt,
         capture: { backend: journal.backend, completeness: "partial", events: journal.events, partialReason: journal.partialReason, resources: journal.resources } });
-    });
+    }, staging);
   } catch (error) {
     if (error instanceof CaptureConsentError || error instanceof CaptureBudgetError || error instanceof BeforeExecutionError) {
       operation = storage.operations.checkpoint(operation, { stage: "partial", execution: { ...execution, roots: capturePlan.roots, resources: capturePlan.budget.report() }, reason: `installer was not run: ${error.message}` });
@@ -348,6 +351,8 @@ export async function install(
       if (error instanceof BeforeExecutionError) fail("install-before-execution", error.message, EXIT_BLOCKED);
     }
     throw error;
+  } finally {
+    if (staging) storage.discardStagedBeforeImages();
   }
   const captured = window.journal ? {
     backend: window.journal.backend, completeness: window.journal.completeness,
@@ -555,6 +560,7 @@ async function observeInstall(
   capturePlan: Awaited<ReturnType<typeof prepareCapture>>,
   beforeRun: (session?: Pick<CaptureSession, "baseline" | "beforeImages">) => Promise<void>,
   onCheckpoint: (journal: Journal, observedAt: string) => Promise<void>,
+  beforeImageStaging?: AbsolutePath,
 ): Promise<InstallWindow> {
   if (!(options.capture ?? true)) {
     return legacyWindow();
@@ -570,6 +576,7 @@ async function observeInstall(
     fallbackRoots: heuristicFallbackRoots(roots),
     beforeFallback: capturePlan.beforeFallback,
     backups,
+    ...(beforeImageStaging ? { beforeImageStaging } : {}),
     budget: capturePlan.budget,
     beforeRun,
     onCheckpoint,

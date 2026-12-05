@@ -14,6 +14,7 @@
 // - Command GC preserves blobs when recovery entries leave references unknown. A grace window
 //   remains an extra retention policy; durable operations pin unpublished before-images first.
 
+import { type BeforeImage, STAGED_BEFORE_IMAGE, type StagedBeforeImage, beforeImageSize } from "./capture/content";
 import type { BlobId, BlobRef, Storage } from "./storage";
 import { CaptureBudget, CaptureBudgetError, type CaptureLimits, captureLimits } from "./capture/budget";
 import {
@@ -37,6 +38,7 @@ import { currentOperationToken, withOperationLease } from "./operation-lease";
 import { lstatSync, opendirSync, renameSync, rmSync, statSync } from "node:fs";
 import { observedRecord, readRecordFile, validateRecordFileV4 } from "./records-v4";
 import type { BackupPolicy } from "./capture/normalize";
+import { NativeDirectory } from "./native-filesystem";
 import { OperationLog } from "./operation-log";
 import type { RecoveryLimits } from "./recovery-retention";
 import { homedir } from "node:os";
@@ -304,18 +306,25 @@ export class FileStorage implements Storage {
    * Stores `content` under its sha256 address, deduplicating by content and refusing anything above
    * the configured size limit. Existing bytes that fail their own integrity check are repaired.
    */
-  async putBlob(content: Uint8Array): Promise<BlobRef> {
+  async putBlob(content: BeforeImage): Promise<BlobRef> {
     const [stored] = await this.putBlobs([content]);
     return stored!;
   }
 
-  async putBlobs(contents: Iterable<Uint8Array>): Promise<BlobRef[]> {
+  async putBlobs(contents: Iterable<BeforeImage>): Promise<BlobRef[]> {
     return this.withOperation(async () => {
       const limits = this.resourceLimits ?? captureLimits();
       const maximum = Math.min(this.backups.sizeLimitBytes, limits.maxBlobBytes);
       let storedBytes: number | undefined;
       const stored: BlobRef[] = [];
       for (const content of contents) {
+        if (!(content instanceof Uint8Array)) {
+          // Staged bytes already sit in the store directory, so one scan still covers the batch.
+          const published = this.publishStaged(content, maximum, limits, () => (storedBytes ??= this.objectBytes(limits)));
+          if (storedBytes !== undefined) storedBytes += published.delta;
+          stored.push(published.ref);
+          continue;
+        }
         const size = content.byteLength;
         if (size > maximum) throw new BlobTooLargeError(size, maximum);
         const id = hashContent(content);
@@ -333,6 +342,85 @@ export class FileStorage implements Storage {
       }
       return stored;
     }, true);
+  }
+
+  /**
+   * Private staging for streamed before-images. It shares the blob directory, so publication is a
+   * same-directory rename, staged bytes count toward the store limit, and an interrupted capture is
+   * swept like any other temporary file.
+   */
+  beforeImageStaging(): string {
+    ensurePrivateDir(dirname(this.recordsPath));
+    ensurePrivateDir(this.objectsDir);
+    return this.objectsDir;
+  }
+
+  /** Removes this process's unpublished staged before-images; published content is unaffected. */
+  discardStagedBeforeImages(pid = process.pid): void {
+    let directory: NativeDirectory;
+    try {
+      directory = new NativeDirectory(this.objectsDir, "no-follow");
+    } catch {
+      return;
+    }
+    try {
+      const prefix = `staged-${pid}-`;
+      for (const entry of this.listObjects()) {
+        if (!entry.name.startsWith(prefix) || !STAGED_BEFORE_IMAGE.test(entry.name)) continue;
+        if (directory.inspect(entry.name)?.kind === "file") directory.unlink(entry.name, "file");
+      }
+      directory.sync();
+    } finally {
+      directory.close();
+    }
+  }
+
+  /**
+   * Publishes one staged before-image after re-hashing the exact staged object. Content that is
+   * already stored intact is deduplicated, and the staged copy is discarded.
+   */
+  private publishStaged(
+    image: StagedBeforeImage,
+    maximum: number,
+    limits: CaptureLimits,
+    storedBytes: () => number,
+  ): { ref: BlobRef; delta: number } {
+    const name = basename(image.staged);
+    if (dirname(image.staged) !== this.objectsDir || !STAGED_BEFORE_IMAGE.test(name) || !BLOB_ID_PATTERN.test(image.id))
+      throw new Error("staged before-image is outside private blob staging");
+    if (image.size > maximum) throw new BlobTooLargeError(image.size, maximum);
+    const directory = new NativeDirectory(this.objectsDir, "no-follow");
+    try {
+      const staged = directory.inspect(name);
+      const existing = directory.inspect(image.id);
+      const intact = existing?.kind === "file" && existing.links === "1" &&
+        Number(existing.size) === image.size && directory.hash(image.id, existing, limits.maxBlobBytes) === image.id;
+      if (intact) {
+        if (staged?.kind === "file") directory.unlink(name, "file");
+        directory.sync();
+        return { ref: { id: image.id, size: image.size }, delta: staged?.kind === "file" ? -Number(staged.size) : 0 };
+      }
+      if (staged?.kind !== "file" || staged.links !== "1" || Number(staged.size) !== image.size || (staged.mode & 0o077) !== 0)
+        throw new BlobCorruptionError(image.id);
+      if (directory.hash(name, staged, limits.maxBlobBytes) !== image.id) throw new BlobCorruptionError(image.id);
+      // The staged bytes are already counted; publishing over a corrupt copy reclaims its bytes.
+      if (storedBytes() - Number(existing?.size ?? 0) > limits.maxStoreBytes)
+        throw new CaptureBudgetError("blob store bytes including atomic staging", limits.maxStoreBytes);
+      directory.replaceFile(name, image.id);
+      directory.sync();
+      const published = directory.inspect(image.id);
+      if (published?.dev !== staged.dev || published.ino !== staged.ino) throw new Error("published before-image changed");
+      return { ref: { id: image.id, size: image.size }, delta: -Number(existing?.size ?? 0) };
+    } catch (error) {
+      try {
+        if (directory.inspect(name)?.kind === "file") directory.unlink(name, "file");
+      } catch {
+        /* The sweep removes stale temporary files. */
+      }
+      throw error;
+    } finally {
+      directory.close();
+    }
   }
 
   /**
@@ -411,10 +499,11 @@ export class FileStorage implements Storage {
    * returns `undefined` the caller records the mutation without a `beforeBlob`, which marks the
    * entry detectable but not restorable.
    */
-  async captureBeforeImage(content: Uint8Array): Promise<BlobRef | undefined> {
+  async captureBeforeImage(content: BeforeImage): Promise<BlobRef | undefined> {
     if (!this.backups.enabled) return undefined;
-    if (content.byteLength > this.backups.sizeLimitBytes) return undefined;
-    return this.putBlob(content);
+    if (beforeImageSize(content) > this.backups.sizeLimitBytes) return undefined;
+    const [stored] = await this.putBlobs([content]);
+    return stored;
   }
 
   /**

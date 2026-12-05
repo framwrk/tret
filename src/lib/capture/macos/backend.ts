@@ -1,8 +1,8 @@
 import type { AbsolutePath, CaptureCompleteness } from "../../../types";
+import { type BeforeImage, discardStagedBeforeImages, privateCaptureRoot, readBackupContent, stageBackupContent } from "../content";
 import type { CaptureBackend, CaptureSession, CaptureStartOptions } from "../backend";
 import type { Journal, JournalEvent, JournalEventInput } from "../events";
 import { diffScopedSnapshots, filesToHash, hashBytes, hashFile, scanScopedRoots, scopedPathKey } from "./scoped";
-import { privateCaptureRoot, readBackupContent } from "../content";
 import { CaptureBudget } from "../budget";
 import type { ContentReadOptions } from "../content";
 import { MACOS_PLATFORM } from "../../platform";
@@ -80,7 +80,7 @@ export class MacosHeuristicCaptureBackend implements CaptureBackend {
     // When backups are enabled the start snapshot keeps each pre-existing file's bytes (within the
     // size limit) alongside its hash, so an overwrite or deletion later still has something to
     // restore. This is the one place content is read before the installer runs; off by default (D2).
-    const beforeImages = before === undefined ? new Map<string, Uint8Array>() : await this.captureBeforeImages(before, options, budget, privateState);
+    const beforeImages = before === undefined ? new Map<string, BeforeImage>() : await this.captureBeforeImages(before, options, budget, privateState);
     for (const reason of before?.errors ?? []) budget.note(`before-scan coverage unknown: ${reason}`);
     budget.check();
     budget.pause();
@@ -137,13 +137,26 @@ export class MacosHeuristicCaptureBackend implements CaptureBackend {
    * content by address. Over-limit or unreadable files are skipped: the mutation is still recorded,
    * it just is not restorable.
    */
-  private async captureBeforeImages(before: ScopedSnapshot, options: CaptureStartOptions, budget: CaptureBudget, privateState: (path: string) => boolean): Promise<Map<string, Uint8Array>> {
+  private async captureBeforeImages(before: ScopedSnapshot, options: CaptureStartOptions, budget: CaptureBudget, privateState: (path: string) => boolean): Promise<Map<string, BeforeImage>> {
     const backups = options.backups;
-    const images = new Map<string, Uint8Array>();
+    const images = new Map<string, BeforeImage>();
     if (backups === undefined || !backups.enabled) return images;
 
     for (const node of before.entries.values()) {
       if (node.kind !== "file" || node.size > backups.sizeLimitBytes) continue;
+      if (options.beforeImageStaging !== undefined && this.read === undefined) {
+        const maxBytes = Math.min(backups.sizeLimitBytes, budget.limits.maxBlobBytes);
+        const staged = await stageBackupContent(node.path, { budget, maxBytes }, options.beforeImageStaging, privateState);
+        if (staged === undefined || staged.size > backups.sizeLimitBytes || !budget.tryConsume("hashBytes", staged.size)) {
+          if (staged) discardStagedBeforeImages([staged]);
+          budget.note(`before-image unavailable for content comparison: ${node.path}`);
+          continue;
+        }
+        node.hash = staged.id;
+        if (images.has(staged.id)) discardStagedBeforeImages([staged]);
+        else images.set(staged.id, staged);
+        continue;
+      }
       const used = budget.used.backupBytes;
       const bytes = await readBackupContent(node.path, { budget, maxBytes: Math.min(backups.sizeLimitBytes, budget.limits.maxBlobBytes) }, privateState, this.read);
       if (bytes === undefined || bytes.byteLength > backups.sizeLimitBytes) {

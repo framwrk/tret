@@ -8,6 +8,7 @@ import { inspectPath, listChildren } from "./uninstall-planner";
 import { rememberCreatedParents, sameFilesystemIdentity } from "./filesystem-identity";
 import type { Storage } from "./storage";
 import { currentPlatform } from "./platform";
+import { nativeRestoreSource } from "./restore-source";
 
 // Verified uninstall (phase 7). The planner decides what is safe to do; this module carries it out.
 // Every operation is re-checked immediately before it runs and is deliberately non-recursive, so a
@@ -148,14 +149,9 @@ export async function applyUninstallPlan(plan: UninstallPlan, options: ApplyUnin
       return;
     }
     try {
-      let bytes: Uint8Array | undefined;
-      if (action.action === "restore") {
-        bytes = await options.storage.getBlob(action.beforeBlob);
-        if (!bytes || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== action.beforeBlob) throw new Error("required before-image is missing or corrupt");
-      }
+      const source = action.action === "restore" ? await nativeRestoreSource(action, (id) => options.storage.getBlob(id)) : undefined;
       await applyNativeAction({
-        approval: action.approval, bytes,
-        mode: action.action === "restore" ? action.mode : undefined,
+        approval: action.approval, source,
         checkpoint: (receipt) => options.nativeCheckpoint!(index, receipt),
       });
       if (action.action === "remove") {
@@ -240,6 +236,12 @@ async function applyRestore(
   failed: AbsolutePath[],
   createdParents: Map<string, string>,
 ): Promise<void> {
+  if (action.beforeBlob === undefined) {
+    // The path-based test adapter writes regular files only; metadata restores need native application.
+    outcomes.push({ path: action.path, outcome: "conflict", reason: "restoration-unavailable" });
+    conflicts.push(action.path);
+    return;
+  }
   let bytes: Uint8Array | undefined;
   try {
     bytes = await storage.getBlob(action.beforeBlob);

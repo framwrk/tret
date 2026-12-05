@@ -1,4 +1,5 @@
 import type { AbsolutePath, CaptureCompleteness } from "../../types";
+import type { BeforeImage } from "./content";
 import type { BlobId } from "../storage";
 import type { CaptureDiagnostics } from "./diagnostics";
 import type { CaptureResourceReport } from "./budget";
@@ -61,6 +62,11 @@ export type RenameEvent = JournalEventBase & {
   from: AbsolutePath;
   to: AbsolutePath;
   semantics?: "exchange" | "uncertain";
+  /**
+   * The name moved with an ordinary directory rename of an ancestor. A successful directory rename
+   * proves that every destination descendant name was absent, so `destinationBefore` is null.
+   */
+  subtree?: true;
   /** Only this endpoint was safely observed; the other spelling is descriptive, not an effect. */
   inScope?: "from" | "to";
   before?: NodeMetadata;
@@ -82,6 +88,8 @@ export type UnlinkEvent = JournalEventBase & {
 export type ChmodEvent = JournalEventBase & {
   type: "chmod";
   path: AbsolutePath;
+  /** Node kind when the backend knew it; absent means a regular file or unknown. */
+  nodeKind?: "file" | "directory";
   before?: { mode?: number };
   after: { mode: number };
 };
@@ -144,5 +152,5 @@ export type Journal = {
    * mutation or deletion is claimed restorable only when its before hash is present here, so a
    * record never advertises a before-image storage cannot return.
    */
-  beforeImages?: Map<BlobId, Uint8Array>;
+  beforeImages?: Map<BlobId, BeforeImage>;
 };

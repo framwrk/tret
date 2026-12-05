@@ -1,9 +1,42 @@
 import { CaptureBudget, CaptureBudgetError } from "./budget";
+import { NativeDirectory, nativeRealpath } from "../native-filesystem";
 import { basename, dirname, join } from "node:path";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
 import { isSensitiveBackupPath } from "../../constants";
-import { nativeRealpath } from "../native-filesystem";
 import { privateStateFilter } from "./self-state";
+import { randomUUID } from "node:crypto";
+
+/**
+ * Before-image content streamed into a private staging file beside the blob store. The store
+ * verifies its hash again and publishes it under `id` by rename, so capture never holds the bytes.
+ */
+export type StagedBeforeImage = { staged: string; id: string; size: number };
+
+/** Captured before-image content: staged on disk in production, in memory for injected readers. */
+export type BeforeImage = Uint8Array | StagedBeforeImage;
+
+export function beforeImageSize(image: BeforeImage): number {
+  return image instanceof Uint8Array ? image.byteLength : image.size;
+}
+
+/** Staged names are temporary-file names, so an interrupted capture is swept like any atomic write. */
+export const STAGED_BEFORE_IMAGE = /^staged-[0-9]+-[0-9a-f-]{36}\.tmp$/;
+
+/** Removes staged files that were never published; already-published content is unaffected. */
+export function discardStagedBeforeImages(images: Iterable<BeforeImage>): void {
+  for (const image of images) {
+    if (image instanceof Uint8Array || !STAGED_BEFORE_IMAGE.test(basename(image.staged))) continue;
+    let directory: NativeDirectory | undefined;
+    try {
+      directory = new NativeDirectory(dirname(image.staged), "no-follow");
+      if (directory.inspect(basename(image.staged))?.kind === "file") directory.unlink(basename(image.staged), "file");
+    } catch {
+      /* The blob-store sweep removes stale temporary files. */
+    } finally {
+      directory?.close();
+    }
+  }
+}
 
 export function privateCaptureRoot(path: string, excluded: (path: string) => boolean): boolean {
   if (excluded(path)) return true;
@@ -20,6 +53,23 @@ export async function readBackupContent(
   excluded = privateStateFilter(),
   read?: typeof readBoundedContent,
 ): Promise<Uint8Array | undefined> {
+  const canonical = backupPath(path, options, excluded);
+  if (canonical === undefined) return undefined;
+  return read ? read(path, options) : readBoundedContent(canonical, options);
+}
+
+/** Like `readBackupContent`, but streams eligible bytes into `stagingDirectory` instead of memory. */
+export async function stageBackupContent(
+  path: string,
+  options: ContentReadOptions,
+  stagingDirectory: string,
+  excluded = privateStateFilter(),
+): Promise<StagedBeforeImage | undefined> {
+  const canonical = backupPath(path, options, excluded);
+  return canonical === undefined ? undefined : stageBoundedContent(canonical, options, stagingDirectory);
+}
+
+function backupPath(path: string, options: ContentReadOptions, excluded: (path: string) => boolean): string | undefined {
   if (isSensitiveBackupPath(path) || excluded(path)) return undefined;
   let canonical: string;
   try {
@@ -29,7 +79,7 @@ export async function readBackupContent(
     return undefined;
   }
   if (isSensitiveBackupPath(canonical) || excluded(canonical)) return undefined;
-  return read ? read(path, options) : readBoundedContent(canonical, options);
+  return canonical;
 }
 
 export type ContentReadOptions = { budget?: CaptureBudget; maxBytes?: number };
@@ -120,6 +170,79 @@ export async function readBoundedContent(path: string, options: ContentReadOptio
       return bytes;
     },
   );
+}
+
+/**
+ * Streams one pinned regular file into an exclusively created private staging file in bounded
+ * chunks, hashing as it copies. The same per-file, aggregate, EOF and change checks as an in-memory
+ * read apply; any failure removes the staged file.
+ */
+export async function stageBoundedContent(
+  path: string,
+  options: ContentReadOptions,
+  stagingDirectory: string,
+): Promise<StagedBeforeImage | undefined> {
+  const budget = options.budget ?? new CaptureBudget();
+  budget.ensurePhase();
+  const name = `staged-${process.pid}-${randomUUID()}.tmp`;
+  let directory: NativeDirectory | undefined;
+  let created = false;
+  const discard = () => {
+    if (!created || !directory) return;
+    try {
+      if (directory.inspect(name)?.kind === "file") directory.unlink(name, "file");
+    } catch {
+      /* The blob-store sweep removes stale temporary files. */
+    }
+  };
+  try {
+    const staged = content(
+      path,
+      { ...options, budget, maxBytes: Math.min(options.maxBytes ?? budget.limits.maxBlobBytes, budget.limits.maxBlobBytes) },
+      "backupBytes",
+      (fd, size) => {
+        if (size > budget.remaining("backupBytes")) {
+          budget.note(`aggregate backup byte budget exhausted before reading: ${path}`);
+          return undefined;
+        }
+        directory = new NativeDirectory(stagingDirectory, "no-follow");
+        const out = directory.openExclusive(name);
+        created = true;
+        try {
+          fchmodSync(out, 0o600);
+          const hash = new Bun.CryptoHasher("sha256");
+          const buffer = new Uint8Array(CHUNK_BYTES);
+          let offset = 0;
+          while (offset < size) {
+            budget.check();
+            const count = readSync(fd, buffer, 0, Math.min(buffer.byteLength, size - offset), null);
+            if (count === 0) throw new Error("file shrank during backup");
+            budget.consume("backupBytes", count);
+            hash.update(buffer.subarray(0, count));
+            let written = 0;
+            while (written < count) {
+              const progress = writeSync(out, buffer, written, count - written);
+              if (progress <= 0) throw new Error("before-image staging write made no progress");
+              written += progress;
+            }
+            offset += count;
+          }
+          fsyncSync(out);
+          return { staged: join(stagingDirectory, name), id: hash.digest("hex"), size };
+        } finally {
+          closeSync(out);
+        }
+      },
+    );
+    if (staged === undefined) discard();
+    else directory!.sync();
+    return staged;
+  } catch (error) {
+    discard();
+    throw error;
+  } finally {
+    directory?.close();
+  }
 }
 
 export function hashBoundedContentSync(path: string, options: ContentReadOptions = {}): string | undefined {

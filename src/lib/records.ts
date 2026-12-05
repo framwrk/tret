@@ -392,6 +392,10 @@ function mutatedIssues(value: unknown, issues: string[]): void {
     if (entry.installedHash !== undefined) requireSha256(entry.installedHash, `${where}.installedHash`, issues);
     if (entry.beforeBlob !== undefined) requireSha256(entry.beforeBlob, `${where}.beforeBlob`, issues);
     if (entry.mode !== undefined) requireMode(entry.mode, `${where}.mode`, issues);
+    priorNodeIssues(entry, "kind", "linkTarget", where, issues);
+    priorNodeIssues(entry, "installedKind", "installedLinkTarget", where, issues);
+    if (entry.installedKind !== undefined && entry.installedHash !== undefined)
+      issues.push(`${where}.installedHash is only valid on a regular file`);
   });
 }
 
@@ -411,7 +415,30 @@ function deletedIssues(value: unknown, issues: string[]): void {
     if (entry.beforeHash !== undefined) requireSha256(entry.beforeHash, `${where}.beforeHash`, issues);
     if (entry.beforeBlob !== undefined) requireSha256(entry.beforeBlob, `${where}.beforeBlob`, issues);
     if (entry.mode !== undefined) requireMode(entry.mode, `${where}.mode`, issues);
+    priorNodeIssues(entry, "kind", "linkTarget", where, issues);
   });
+}
+
+/**
+ * A non-file node kind and its link text. Content fingerprints and before-images describe regular
+ * files only, so they cannot accompany a symlink or directory before-state.
+ */
+function priorNodeIssues(
+  entry: Record<string, unknown>,
+  kindKey: "kind" | "installedKind",
+  targetKey: "linkTarget" | "installedLinkTarget",
+  where: string,
+  issues: string[],
+): void {
+  const kind = entry[kindKey];
+  if (kind !== undefined && kind !== "symlink" && kind !== "directory")
+    issues.push(`${where}.${kindKey} must be "symlink" or "directory"`);
+  if (entry[targetKey] !== undefined) {
+    requireNonEmptyString(entry[targetKey], `${where}.${targetKey}`, issues);
+    if (kind !== "symlink") issues.push(`${where}.${targetKey} is only valid on a symlink`);
+  }
+  if (kindKey === "kind" && kind !== undefined && (entry.beforeBlob !== undefined || entry.beforeHash !== undefined))
+    issues.push(`${where} content fingerprints are only valid on a regular file`);
 }
 
 /** Validates the optional `managedBy` field: a known manager, a package spec, and an absolute shared root. */

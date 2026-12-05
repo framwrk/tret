@@ -133,6 +133,9 @@ export type OwnedEntry = {
   installedHash?: string;
 };
 
+/** Node kinds whose window-start state can be restored without content bytes. Absent means a regular file or unknown. */
+export type PriorNodeKind = "symlink" | "directory";
+
 /** A pre-existing path the install changed, retaining the prior content when a before-image exists. */
 export type MutatedEntry = {
   path: AbsolutePath;
@@ -142,6 +145,14 @@ export type MutatedEntry = {
   beforeBlob?: string;
   /** Permission bits (`0o7777` max) before the install changed the path, when the capture knew them. */
   mode?: number;
+  /** Window-start node kind when it was a symlink or directory; absent for regular files and unknown nodes. */
+  kind?: PriorNodeKind;
+  /** Window-start link text, only on a symlink `kind`. */
+  linkTarget?: string;
+  /** Installed node kind when it is not a regular file. */
+  installedKind?: PriorNodeKind;
+  /** Installed link text, only on a symlink `installedKind`. */
+  installedLinkTarget?: string;
 };
 
 /** A pre-existing path the install removed, retaining the prior content when a before-image exists. */
@@ -151,6 +162,10 @@ export type DeletedEntry = {
   beforeBlob?: string;
   /** Permission bits (`0o7777` max) the path had before the install removed it, when known. */
   mode?: number;
+  /** Window-start node kind when it was a symlink or directory; absent for regular files and unknown nodes. */
+  kind?: PriorNodeKind;
+  /** Window-start link text, only on a symlink `kind`. */
+  linkTarget?: string;
 };
 
 /** A recognized package-manager layout; recognition does not authorize manager execution. */
