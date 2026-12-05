@@ -70,6 +70,15 @@ test("before-images stay with the ordinary verified file planner, never a line c
   );
 });
 
+test("a profile symlink with recorded link text uses the ordinary restore planner", () => {
+  const home = testHome();
+  const path = join(home, ".bashrc");
+  const link = { path, kind: "symlink" as const, linkTarget: "dotfiles/bashrc" };
+  expect(unverifiedShellEdits(record(home, { mutated: [{ ...link, installedHash: "a".repeat(64) }] }), LINUX_PLATFORM, home)).toEqual([]);
+  expect(unverifiedShellEdits(record(home, { deleted: [link] }), LINUX_PLATFORM, home)).toEqual([]);
+  expect(unverifiedShellEdits(record(home, { deleted: [{ path, kind: "symlink" as const }] }), LINUX_PLATFORM, home)).toEqual([path]);
+});
+
 test("unrelated configs and similarly named profiles do not become shell scopes", () => {
   const home = testHome();
   const paths = [join(home, ".bashrc.backup"), join(home, ".config/fixture/config"), join(home, "other/.bashrc")];

@@ -1,8 +1,8 @@
 import type { AbsolutePath, DeletedEntry, EffectEvidence, MutatedEntry, OwnedEntry, OwnedKind, OwnershipConfidence, RecordV3 } from "../types";
 import { type CleanupApproval, type CleanupSnapshot, cleanupSnapshot, protectedCleanupPath, sameApprovedSnapshot } from "./cleanup-authority";
+import { type RestoreFields, deletedRestoreSource, mutatedRestoreSource, restoreFields } from "./restore-source";
 import { lstatSync, readdirSync } from "node:fs";
 import { ownershipConfidence, ownershipMarker, ownershipNote } from "./ownership";
-import type { BlobId } from "./storage";
 import { FileStorage } from "./store";
 import type { FilesystemIdentity } from "./filesystem-identity";
 import type { ManualCleanup } from "./system-scope";
@@ -62,17 +62,15 @@ export type UninstallDetectedKind = "mutated" | "deleted";
  */
 export type UninstallAction =
   | { action: "remove"; path: AbsolutePath; kind: OwnedKind; plannedState: UninstallVerification; approval?: CleanupApproval }
-  | {
+  | ({
       action: "restore";
       path: AbsolutePath;
+      /** Current node kind the restore replaces or changes in place. */
       kind: OwnedKind;
-      beforeBlob: BlobId;
-      /** Recorded pre-install permission bits; the applier restores them when the capture knew them. */
-      mode?: number;
       /** Snapshot checked by the planner; the applier requires this exact state before writing. */
       plannedState: UninstallVerification;
       approval?: CleanupApproval;
-    }
+    } & RestoreFields)
   | { action: "skip"; path: AbsolutePath; reason: UninstallSkipReason }
   | { action: "detected"; path: AbsolutePath; kind: UninstallDetectedKind }
   | { action: "conflict"; path: AbsolutePath; reason: UninstallConflictReason };
@@ -326,11 +324,11 @@ export class VerifiedUninstallPlanner implements UninstallPlanner {
       if (this.eligibility) reason = await this.eligibility(record, section, action.path, verification);
       else if (action.action === "detected") reason = "restoration-unavailable";
       else if (action.action === "restore" && action.mode !== undefined && (action.mode & 0o7000) !== 0) reason = "restoration-unavailable";
-      else if (action.action === "restore" && beforeHashes.get(action.path) !== undefined && beforeHashes.get(action.path) !== action.beforeBlob) reason = "restoration-unavailable";
+      else if (action.action === "restore" && action.beforeBlob !== undefined && beforeHashes.get(action.path) !== undefined && beforeHashes.get(action.path) !== action.beforeBlob) reason = "restoration-unavailable";
       else if (protectedCleanupPath(action.path, context.home)) reason = "protected-root";
       else if (decision?.authority !== "user-approved" || decision.approval.action !== action.action) reason = "unapproved";
       else if (!verification.snapshot || !sameApprovedSnapshot(decision.approval.current, verification.snapshot)) reason = "approval-changed";
-      else if (action.action === "restore") {
+      else if (action.action === "restore" && action.beforeBlob !== undefined) {
         try {
           const bytes = await getBlob(action.beforeBlob);
           if (!bytes || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== action.beforeBlob) reason = "missing-blob";
@@ -503,10 +501,11 @@ function planSymlink(entry: OwnedEntry, verification: UninstallVerification, for
 }
 
 /**
- * Plans one mutation. A before-image is required to restore; without one the change is detect-only
- * and reported rather than blocking. With a before-image, the current bytes must still equal the
- * recorded installed hash (and a hash must exist) before uninstall will overwrite them. The entry's
- * recorded pre-install mode travels with the restore so the applier can put it back.
+ * Plans one mutation. Restoration needs a supported source: file before-image bytes, recorded link
+ * text, an empty directory's mode, or a mode change on unchanged content. Without one the change is
+ * detect-only. The current object must still equal the recorded installed state (a fingerprint for
+ * a file, link text for a symlink, the kind for a directory) before uninstall replaces or changes it.
+ * A directory can only change its mode in place: it is never replaced by another node.
  */
 function planMutation(
   entry: MutatedEntry,
@@ -515,25 +514,37 @@ function planMutation(
 ): UninstallAction {
   const { path } = entry;
   if (isShared(path)) return { action: "conflict", path, reason: "shared-owner" };
-  // No before-image: nothing to restore from, so the install's edit is detectable but not
-  // reversible. Report it as informational instead of a permanent `missing-blob` conflict (D2).
-  if (entry.beforeBlob === undefined) return { action: "detected", path, kind: "mutated" };
+  // No supported source: the install's edit is detectable but not reversible (D2).
+  const source = mutatedRestoreSource(entry);
+  if (!source) return { action: "detected", path, kind: "mutated" };
   if (!verification.exists) return { action: "conflict", path, reason: "diverged" };
-  if (verification.hash === undefined) return { action: "conflict", path, reason: "unreadable" };
-  if (entry.installedHash !== undefined && verification.hash !== entry.installedHash)
-    return { action: "conflict", path, reason: "diverged" };
-  if (entry.installedHash === undefined) return { action: "conflict", path, reason: "unverified" };
+  const mismatch = installedStateMismatch(entry, verification);
+  if (mismatch) return { action: "conflict", path, reason: mismatch };
+  if (verification.kind === "directory" && source.kind !== "mode") return { action: "detected", path, kind: "mutated" };
   return {
     action: "restore",
     path,
     kind: verification.kind ?? "file",
-    beforeBlob: entry.beforeBlob,
-    ...(entry.mode === undefined ? {} : { mode: entry.mode }),
+    ...restoreFields(source),
     plannedState: snapshotState(verification),
   };
 }
 
-/** Plans one deletion: restore only while the path is still absent and a before-image exists. */
+/** Whether the current object still equals the recorded installed state. */
+function installedStateMismatch(entry: MutatedEntry, verification: UninstallVerification): UninstallConflictReason | undefined {
+  if (entry.installedKind === "symlink") {
+    if (verification.kind !== "symlink") return "diverged";
+    if (entry.installedLinkTarget === undefined || verification.linkTarget === undefined) return "unverified";
+    return verification.linkTarget === entry.installedLinkTarget ? undefined : "diverged";
+  }
+  if (entry.installedKind === "directory") return verification.kind === "directory" ? undefined : "diverged";
+  if (verification.kind !== undefined && verification.kind !== "file") return "diverged";
+  if (verification.hash === undefined) return "unreadable";
+  if (entry.installedHash === undefined) return "unverified";
+  return verification.hash === entry.installedHash ? undefined : "diverged";
+}
+
+/** Plans one deletion: restore only while the path is still absent and a supported source exists. */
 function planDeletion(
   entry: DeletedEntry,
   verification: UninstallVerification,
@@ -541,15 +552,15 @@ function planDeletion(
 ): UninstallAction {
   const { path } = entry;
   if (isShared(path)) return { action: "conflict", path, reason: "shared-owner" };
-  // As with a mutation, a deletion without a before-image cannot be reversed; report it, don't block.
-  if (entry.beforeBlob === undefined) return { action: "detected", path, kind: "deleted" };
+  // As with a mutation, a deletion without a supported source cannot be reversed.
+  const source = deletedRestoreSource(entry);
+  if (!source) return { action: "detected", path, kind: "deleted" };
   if (verification.exists) return { action: "conflict", path, reason: "diverged" };
   return {
     action: "restore",
     path,
-    kind: "file",
-    beforeBlob: entry.beforeBlob,
-    ...(entry.mode === undefined ? {} : { mode: entry.mode }),
+    kind: source.kind === "symlink" || source.kind === "directory" ? source.kind : "file",
+    ...restoreFields(source),
     plannedState: snapshotState(verification),
   };
 }

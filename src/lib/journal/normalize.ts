@@ -130,6 +130,11 @@ export function normalizeJournal(input: NormalizeInput): NormalizedEffects {
       diagnostics.push({ code: "unsupported", message: "rename destination prior state is unknown", paths: [event.to] });
     }
     to.current = destNode;
+    // One explanation covers a directory move; its descendants move with it.
+    if (event.subtree) {
+      if (from.initial === null) from.removed = "rename";
+      return;
+    }
     if (from.initial === null) {
       from.removed = "rename";
       diagnostics.push({ code: "temp-rename", message: "a temporary path was renamed onto its destination", paths: [event.from, event.to] });
@@ -194,6 +199,7 @@ export function normalizeJournal(input: NormalizeInput): NormalizedEffects {
         // `undefined` or a prior node both mean the path was not created by this install.
         const existedBefore = state.initial !== null;
         const prior = event.before?.mode ?? state.current?.mode;
+        const kind = event.nodeKind ?? "file";
         if (state.current) {
           state.current = { ...state.current, mode: event.after.mode };
         } else {
@@ -201,9 +207,9 @@ export function normalizeJournal(input: NormalizeInput): NormalizedEffects {
           // without it, existence is still unproven and the mode stays unknown rather than
           // claiming the post-chmod mode was the original (which a restore would re-apply).
           if (state.initial === undefined) {
-            state.initial = event.before?.mode === undefined ? { kind: "file" } : { kind: "file", mode: event.before.mode };
+            state.initial = event.before?.mode === undefined ? { kind } : { kind, mode: event.before.mode };
           }
-          state.current = { kind: "file", mode: event.after.mode };
+          state.current = { kind, mode: event.after.mode };
         }
         if (prior === undefined || prior !== event.after.mode) {
           state.modeChanged = true;
@@ -374,12 +380,24 @@ function mutatedEntry(
   available: ReadonlySet<string>,
 ): MutatedEntry {
   const entry: MutatedEntry = { path };
-  if (before?.hash !== undefined) entry.beforeHash = before.hash;
-  if (after.hash !== undefined) entry.installedHash = after.hash;
-  if (before?.mode !== undefined) entry.mode = before.mode;
-  const blob = beforeImage(before, backups, available);
-  if (blob !== undefined) entry.beforeBlob = blob;
+  if (before?.kind === "symlink" || before?.kind === "directory") Object.assign(entry, priorNode(before));
+  else {
+    if (before?.hash !== undefined) entry.beforeHash = before.hash;
+    if (before?.mode !== undefined) entry.mode = before.mode;
+    const blob = beforeImage(before, backups, available);
+    if (blob !== undefined) entry.beforeBlob = blob;
+  }
+  if (after.kind === "symlink" || after.kind === "directory") {
+    entry.installedKind = after.kind;
+    if (after.kind === "symlink" && after.target) entry.installedLinkTarget = after.target;
+  } else if (after.kind === "file" && after.hash !== undefined) entry.installedHash = after.hash;
   return entry;
+}
+
+/** A symlink keeps only its link text; a directory keeps only its permission bits. */
+function priorNode(before: NodeState): Pick<DeletedEntry, "kind" | "linkTarget" | "mode"> {
+  if (before.kind === "symlink") return { kind: "symlink", ...(before.target ? { linkTarget: before.target } : {}) };
+  return { kind: "directory", ...(before.mode === undefined ? {} : { mode: before.mode }) };
 }
 
 function deletedEntry(
@@ -389,6 +407,7 @@ function deletedEntry(
   available: ReadonlySet<string>,
 ): DeletedEntry {
   const entry: DeletedEntry = { path };
+  if (before.kind === "symlink" || before.kind === "directory") return { ...entry, ...priorNode(before) };
   if (before.hash !== undefined) entry.beforeHash = before.hash;
   if (before.mode !== undefined) entry.mode = before.mode;
   const blob = beforeImage(before, backups, available);

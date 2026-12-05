@@ -2,6 +2,7 @@ import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../con
 import { candidateEffects, observedRecord } from "../lib/records-v4";
 import { cleanupSnapshot, protectedCleanupPath } from "../lib/cleanup-authority";
 import { confirm, log } from "../lib/utilities";
+import { deletedRestoreSource, describeRestoreSource, mutatedRestoreSource, ownerAccessible } from "../lib/restore-source";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
 import { FileStorage } from "../lib/store";
@@ -121,7 +122,15 @@ export async function approve(
       fail("approve-absent", "the recorded mutation is now absent; manual reconciliation is required", EXIT_BLOCKED);
     if (selected.section === "deleted" && current.node)
       fail("approve-reappeared", "the deleted path is occupied; its current object was preserved", EXIT_BLOCKED);
-    if (selected.section === "mutated" && mutation?.installedHash !== undefined && mutation.installedHash !== current.hash)
+    if (
+      selected.section === "mutated" &&
+      mutation &&
+      (mutation.installedKind === "symlink"
+        ? current.node?.kind !== "symlink" || mutation.installedLinkTarget !== current.linkTarget
+        : mutation.installedKind === "directory"
+          ? current.node?.kind !== "directory"
+          : mutation.installedHash !== undefined && mutation.installedHash !== current.hash)
+    )
       fail(
         "approve-modified",
         "the current object differs from its recorded fingerprint; existing evidence was preserved",
@@ -161,20 +170,38 @@ export async function approve(
     );
   }
   if (action === "restore") {
-    const entry = [...record.mutated, ...record.deleted].find((entry) => entry.path === path)!;
-    if (!entry.beforeBlob || (entry.mode !== undefined && (entry.mode & 0o7000) !== 0))
-      fail("approve-restore", "supported before-image bytes and ordinary permission bits are required", EXIT_BLOCKED);
-    let bytes;
-    try {
-      bytes = await storage.getBlob(entry.beforeBlob);
-    } catch {
-      fail("approve-blob", "the required before-image failed integrity verification", EXIT_BLOCKED);
+    const deletion = record.deleted.find((entry) => entry.path === path);
+    const entry = selected.section === "mutated" ? mutation! : deletion!;
+    const source = selected.section === "mutated" ? mutatedRestoreSource(mutation!) : deletedRestoreSource(deletion!);
+    if (!source || (entry.mode !== undefined && (entry.mode & 0o7000) !== 0))
+      fail("approve-restore", "a supported before-state and ordinary permission bits are required", EXIT_BLOCKED);
+    let size = 0;
+    if (source.kind === "file") {
+      let bytes;
+      try {
+        bytes = await storage.getBlob(source.blob);
+      } catch {
+        fail("approve-blob", "the required before-image failed integrity verification", EXIT_BLOCKED);
+      }
+      if (!bytes || (entry.beforeHash !== undefined && entry.beforeHash !== source.blob))
+        fail("approve-blob", "the required before-image is missing or inconsistent", EXIT_BLOCKED);
+      size = bytes.byteLength;
     }
-    if (!bytes || (entry.beforeHash !== undefined && entry.beforeHash !== entry.beforeBlob))
-      fail("approve-blob", "the required before-image is missing or inconsistent", EXIT_BLOCKED);
-    if (current.node && current.node.kind !== "file")
+    // A directory is never replaced by restoration; only its mode changes in place. A mode restore
+    // keeps the same object, so its current kind must be the recorded one.
+    if (
+      current.node &&
+      (source.kind === "mode"
+        ? current.node.kind !== (mutation?.kind === "directory" ? "directory" : "file")
+        : current.node.kind !== "file" && (current.node.kind !== "symlink" || mutation?.installedKind !== "symlink"))
+    )
       fail("approve-type", "restoring this node type requires manual reconciliation", EXIT_BLOCKED);
-    if (selected.section === "mutated" && mutation?.installedHash === undefined) {
+    // Verification reads the object, so a mode its owner cannot read could never be confirmed.
+    if (source.kind === "mode" && current.node && !ownerAccessible(current.node.kind, current.node.mode))
+      fail("approve-type", "the current mode denies its owner the access verification needs; reconcile manually", EXIT_BLOCKED);
+    if (source.kind === "mode" && current.node?.kind === "file" && mutation?.installedHash !== current.hash)
+      fail("approve-modified", "the current file differs from its recorded fingerprint; existing evidence was preserved", EXIT_BLOCKED);
+    if (selected.section === "mutated" && mutation?.installedKind === undefined && mutation?.installedHash === undefined) {
       record = observedRecord(
         {
           ...record,
@@ -185,7 +212,7 @@ export async function approve(
         true,
       );
     }
-    log(`restore ${path} from before-image ${entry.beforeBlob} (${bytes.byteLength} bytes)`);
+    log(`restore ${path} from ${describeRestoreSource(source)}${source.kind === "file" ? ` (${size} bytes)` : ""}`);
   } else log(`remove the exact current ${current.node!.kind} at ${path}`);
   log("this is user-authorized cleanup; it does not prove installer ownership or historical reversal");
   if (!yes && !confirm("approve this action on this object? [y/N]"))

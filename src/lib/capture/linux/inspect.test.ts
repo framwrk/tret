@@ -163,7 +163,7 @@ describe("linux capture baseline: before-images", () => {
     // ...and the bytes are kept under their content address for the eventual restore.
     const hash = sha256("original-config\n");
     expect(beforeImages.has(hash)).toBe(true);
-    expect(new TextDecoder().decode(beforeImages.get(hash))).toBe("original-config\n");
+    expect(new TextDecoder().decode(beforeImages.get(hash) as Uint8Array)).toBe("original-config\n");
   });
 
   test("leaves over-limit and unreadable files kind-only", async () => {

@@ -24,6 +24,7 @@ function bind() {
     mkdirat: { args: ["i32", "ptr", "i32"], returns: "i32" },
     unlinkat: { args: ["i32", "ptr", "i32"], returns: "i32" },
     readlinkat: { args: ["i32", "ptr", "ptr", "u64"], returns: "i64" },
+    symlinkat: { args: ["ptr", "i32", "ptr"], returns: "i32" },
     realpath: { args: ["ptr", "ptr"], returns: "ptr" },
     free: { args: ["ptr"], returns: "void" },
   } as const;
@@ -218,6 +219,56 @@ export class NativeDirectory {
     if (this.native.mkdirat(this.fd, nameBytes(name), 0o700) !== 0)
       throw new Error("cannot exclusively create an action directory");
     return new NativeDirectory("", { directory: this, name });
+  }
+
+  /** Creates an empty directory with exact ordinary permission bits, independent of the umask. */
+  createDirectoryWithMode(name: string, mode: number): NodeIdentity {
+    if (!Number.isSafeInteger(mode) || mode < 0 || mode > 0o777)
+      throw new Error("restoration supports ordinary permission bits only");
+    const directory = this.createDirectory(name);
+    try {
+      fchmodSync(directory.fd, mode);
+      fsyncSync(directory.fd);
+      return descriptorIdentity(directory.fd);
+    } finally {
+      directory.close();
+    }
+  }
+
+  /** Creates a symlink with exact link text; an existing name is never replaced. */
+  symlinkExclusive(name: string, target: string): NodeIdentity {
+    this.assertOpen();
+    if (!target || target.includes("\0")) throw new Error("link text must be non-empty without NUL");
+    const text = new TextEncoder().encode(target + "\0");
+    if (text.byteLength > 64 * 1024) throw new Error("link text exceeds 64 KiB");
+    if (this.native.symlinkat(text, this.fd, nameBytes(name)) !== 0) throw new Error("cannot exclusively create the symlink");
+    const created = this.inspect(name);
+    if (created?.kind !== "symlink" || this.linkTarget(name) !== target) throw new Error("created symlink changed");
+    return created;
+  }
+
+  /**
+   * Changes permission bits on the exact approved file or directory. The descriptor is opened
+   * without following a final link and must name the expected object before and after the change.
+   */
+  chmodExact(name: string, expected: NodeIdentity, mode: number): NodeIdentity {
+    this.assertOpen();
+    if (!Number.isSafeInteger(mode) || mode < 0 || mode > 0o777)
+      throw new Error("restoration supports ordinary permission bits only");
+    if (expected.kind !== "file" && expected.kind !== "directory") throw new Error("mode restoration requires a file or directory");
+    const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | (expected.kind === "directory" ? constants.O_DIRECTORY : 0);
+    const fd = this.native.openat(this.fd, nameBytes(name), flags, 0);
+    if (fd < 0) throw new Error("cannot open the approved object without following links");
+    try {
+      const actual = descriptorIdentity(fd);
+      if (!(["dev", "ino", "kind", "uid", "gid"] as const).every((key) => actual[key] === expected[key]))
+        throw new Error("approved object changed before its mode was restored");
+      fchmodSync(fd, mode);
+      fsyncSync(fd);
+      return descriptorIdentity(fd);
+    } finally {
+      closeSync(fd);
+    }
   }
 
   /** Requires kernel/filesystem support for no-replace rename; there is no racy fallback. */

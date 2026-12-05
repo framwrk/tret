@@ -119,8 +119,9 @@ tret recover
   those effects and their record remain available after the executable is gone.
   If full recorded-scope cleanup has capture gaps, it exits `1` with a receipt
   even when every tracked action completes.
-- A dry-run uses the same preflight as apply. Restore requires a valid before-image;
-  a stored reference alone is insufficient. Native application uses pinned directory
+- A dry-run uses the same preflight as apply. Restore requires a supported recorded
+  source: verified before-image bytes, a symlink's link text, an empty directory's
+  mode, or a mode change on unchanged content. A stored reference alone is insufficient. Native application uses pinned directory
   descriptors, private staging and no-replace renames. Unsupported capabilities refuse work.
 - `--force` permits a previewed installed-fingerprint mismatch only when the exact
   current object has a valid cleanup approval. It never grants authority, bypasses

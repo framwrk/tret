@@ -1,4 +1,5 @@
 import type { AbsolutePath, RecordV3 } from "../types";
+import { deletedRestoreSource, mutatedRestoreSource } from "./restore-source";
 import { dirname, join, resolve } from "node:path";
 import type { Platform } from "./platform";
 import { canonicalCandidate } from "./cleanup-authority";
@@ -22,8 +23,10 @@ export function unverifiedShellEdits(
     try { canonical = nativeRealpath(path); } catch { canonical = canonicalCandidate(path); }
     return { kind: config.kind, match: new Set([key(path), key(canonical)]) };
   });
-  const paths = [...record.mutated, ...record.deleted]
-    .filter((entry) => entry.beforeBlob === undefined)
+  const paths = [
+    ...record.mutated.filter((entry) => mutatedRestoreSource(entry) === undefined),
+    ...record.deleted.filter((entry) => deletedRestoreSource(entry) === undefined),
+  ]
     .filter((entry) => {
       const spellings = [entry.path, canonicalCandidate(entry.path)];
       return configs.some(({ kind, match }) =>

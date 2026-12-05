@@ -208,7 +208,7 @@ describe("linux capture backend: before-images", () => {
       const installedHash = new Bun.CryptoHasher("sha256").update("installed\n").digest("hex");
       const before = journal.events.find((event) => event.type === "write")?.before;
       expect(before).toEqual({ kind: "file", hash: originalHash, size: 9, mode: 0o640, mtimeMs: expect.any(Number) });
-      expect(new TextDecoder().decode(journal.beforeImages?.get(originalHash))).toBe("original\n");
+      expect(new TextDecoder().decode(journal.beforeImages?.get(originalHash) as Uint8Array)).toBe("original\n");
 
       // End to end: the captured bytes gate the record's restore claim.
       const effects = normalizeJournal({

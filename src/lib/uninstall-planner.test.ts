@@ -886,3 +886,68 @@ describe("uninstall planner contract", () => {
     }
   });
 });
+
+describe("VerifiedUninstallPlanner node and metadata restoration", () => {
+  const base = (): RecordV3 => ({ ...record(), owned: [] });
+
+  test("plans recorded symlinks and empty directories only while their names stay absent", async () => {
+    const target = {
+      ...base(),
+      deleted: [
+        { path: "/h/link", kind: "symlink" as const, linkTarget: "../tool" },
+        { path: "/h/dir", kind: "directory" as const, mode: 0o750 },
+        { path: "/h/no-target", kind: "symlink" as const },
+        { path: "/h/no-mode", kind: "directory" as const },
+      ],
+    };
+    const plan = await planFor(target, { "/h/dir": { exists: true, kind: "file", hash: h("c") } });
+    expect(plan.actions).toEqual([
+      { action: "restore", path: "/h/link", kind: "symlink", beforeKind: "symlink", linkTarget: "../tool", plannedState: { exists: false } },
+      { action: "conflict", path: "/h/dir", reason: "diverged" },
+      { action: "detected", path: "/h/no-target", kind: "deleted" },
+      { action: "detected", path: "/h/no-mode", kind: "deleted" },
+    ]);
+  });
+
+  test("requires the recorded installed link text before replacing a retargeted symlink", async () => {
+    const entry = { path: "/h/link", kind: "symlink" as const, linkTarget: "first", installedKind: "symlink" as const, installedLinkTarget: "second" };
+    const target = { ...base(), mutated: [entry] };
+    const matching = await planFor(target, { "/h/link": { exists: true, kind: "symlink", linkTarget: "second" } });
+    expect(matching.actions[0]).toMatchObject({ action: "restore", beforeKind: "symlink", linkTarget: "first", kind: "symlink" });
+    const changed = await planFor(target, { "/h/link": { exists: true, kind: "symlink", linkTarget: "user" } });
+    expect(changed.actions[0]).toEqual({ action: "conflict", path: "/h/link", reason: "diverged" });
+    const unknown = await planFor({ ...target, mutated: [{ ...entry, installedLinkTarget: undefined }] }, {
+      "/h/link": { exists: true, kind: "symlink", linkTarget: "second" },
+    });
+    expect(unknown.actions[0]).toEqual({ action: "conflict", path: "/h/link", reason: "unverified" });
+  });
+
+  test("never replaces a directory and restores only its mode in place", async () => {
+    const target = {
+      ...base(),
+      mutated: [
+        { path: "/h/modes", kind: "directory" as const, mode: 0o755, installedKind: "directory" as const },
+        { path: "/h/was-link", kind: "symlink" as const, linkTarget: "x", installedKind: "directory" as const },
+      ],
+    };
+    const plan = await planFor(target, {
+      "/h/modes": { exists: true, kind: "directory" },
+      "/h/was-link": { exists: true, kind: "directory" },
+    });
+    expect(plan.actions).toEqual([
+      { action: "restore", path: "/h/modes", kind: "directory", beforeKind: "mode", mode: 0o755, plannedState: { exists: true, kind: "directory" } },
+      { action: "detected", path: "/h/was-link", kind: "mutated" },
+    ]);
+  });
+
+  test("restores a file mode in place only when both fingerprints prove unchanged content", async () => {
+    const same = { path: "/h/script", beforeHash: h("c"), installedHash: h("c"), mode: 0o644 };
+    const target = { ...base(), mutated: [same, { ...same, path: "/h/edited", installedHash: h("d") }] };
+    const plan = await planFor(target, {
+      "/h/script": { exists: true, kind: "file", hash: h("c") },
+      "/h/edited": { exists: true, kind: "file", hash: h("d") },
+    });
+    expect(plan.actions[0]).toMatchObject({ action: "restore", beforeKind: "mode", mode: 0o644 });
+    expect(plan.actions[1]).toEqual({ action: "detected", path: "/h/edited", kind: "mutated" });
+  });
+});

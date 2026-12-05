@@ -6,6 +6,7 @@ import { MemoryBaseline, RealFsInspector, captureBaseline } from "./inspect";
 import { excludePrivateState, privateStateFilter } from "../self-state";
 import { existsSync, readFileSync } from "node:fs";
 import type { AbsolutePath } from "../../../types";
+import type { BeforeImage } from "../content";
 import type { BlobId } from "../../storage";
 import { CaptureBudget } from "../budget";
 import type { TracerResult } from "./raw";
@@ -43,7 +44,7 @@ export type LinuxCaptureBackendOptions = {
 /** The pre-window baseline plus any before-image bytes the capture read alongside it. */
 type ResolvedBaseline = {
   baseline: Baseline;
-  beforeImages: Map<BlobId, Uint8Array>;
+  beforeImages: Map<BlobId, BeforeImage>;
 };
 
 export class LinuxCaptureBackend implements CaptureBackend {
@@ -173,7 +174,8 @@ export class LinuxCaptureBackend implements CaptureBackend {
       // eligible file once, for its before-image (see `captureBaseline`).
       const captured: CapturedBaseline = await captureBaseline(
         options.roots,
-        { inspector: this.inspector, budget: options.budget, ...(options.backups ? { backups: options.backups } : {}) },
+        { inspector: this.inspector, budget: options.budget, ...(options.backups ? { backups: options.backups } : {}),
+          ...(options.beforeImageStaging ? { staging: options.beforeImageStaging } : {}) },
       );
       return captured;
     }

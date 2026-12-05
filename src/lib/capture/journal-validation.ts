@@ -46,6 +46,7 @@ export function validJournalEvents(events: unknown[], version: 1 | 2): events is
         path(event.from) &&
         path(event.to) &&
         (event.semantics === undefined || event.semantics === "exchange" || event.semantics === "uncertain") &&
+        (event.subtree === undefined || (event.subtree === true && event.semantics === undefined && event.destinationBefore === null)) &&
         (event.inScope === undefined ||
           (event.semantics === "uncertain" && (event.inScope === "from" || event.inScope === "to"))) &&
         (event.sourceAfter === undefined || event.semantics !== undefined) &&
@@ -86,6 +87,7 @@ export function validJournalEvents(events: unknown[], version: 1 | 2): events is
         );
       case "chmod":
         return (
+          (event.nodeKind === undefined || event.nodeKind === "file" || event.nodeKind === "directory") &&
           object(event.after) &&
           mode(event.after.mode) &&
           (event.before === undefined || (object(event.before) && (event.before.mode === undefined || mode(event.before.mode))))

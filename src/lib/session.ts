@@ -57,6 +57,8 @@ export type BoundedSessionOptions<T> = {
   roots: AbsolutePath[];
   /** Before-image backup policy (D2); off by default, so no content is captured unless opted in. */
   backups?: BackupPolicy;
+  /** Private blob staging for streamed before-images. */
+  beforeImageStaging?: AbsolutePath;
   /** The bounded work to run while capture is attached. */
   run: (session: CaptureSession) => Promise<T>;
   /** Durable barrier after baseline/attach, before external work. A failure never triggers fallback. */
@@ -105,6 +107,7 @@ export async function runBoundedSession<T>(options: BoundedSessionOptions<T>): P
     // Omit the key entirely when no policy is supplied, so a plain window's start options stay exact.
     ...(options.backups === undefined ? {} : { backups: options.backups }),
     ...(options.budget ? { budget: options.budget } : {}),
+    ...(options.beforeImageStaging ? { beforeImageStaging: options.beforeImageStaging } : {}),
   });
 
   try {

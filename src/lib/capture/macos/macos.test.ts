@@ -237,7 +237,7 @@ describe("macOS scoped snapshot diff", () => {
     const events = diffScopedSnapshots(before, after);
     expect(events.map((event) => event.type)).toEqual(["unlink", "mkdir"]);
     const effects = normalize(events);
-    expect(effects.mutated).toEqual([{ path: "/s/x", mode: 0o644 }]);
+    expect(effects.mutated).toEqual([{ path: "/s/x", mode: 0o644, installedKind: "directory" }]);
     expect(effects.owned).toEqual([]);
     expect(effects.deleted).toEqual([]);
   });

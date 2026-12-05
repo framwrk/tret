@@ -163,15 +163,15 @@ describe.skipIf(!ENABLED)("linux real-strace smoke", () => {
     // deleted file carry a restorable before-image under their content address.
     const mutated = effects.mutated.find((entry) => entry.path === join(home, "existing.txt"))!;
     expect(mutated.beforeBlob).toBeDefined();
-    expect(new TextDecoder().decode(journal.beforeImages!.get(mutated.beforeBlob!))).toBe("before\n");
+    expect(new TextDecoder().decode(journal.beforeImages!.get(mutated.beforeBlob!) as Uint8Array)).toBe("before\n");
     const aliasMutation = effects.mutated.find((entry) => entry.path === join(home, "right", "config"))!;
-    expect(new TextDecoder().decode(journal.beforeImages!.get(aliasMutation.beforeBlob!))).toBe("alias before\n");
+    expect(new TextDecoder().decode(journal.beforeImages!.get(aliasMutation.beforeBlob!) as Uint8Array)).toBe("alias before\n");
     expect(aliasMutation.installedHash).toBe(new Bun.CryptoHasher("sha256").update("alias after\n").digest("hex"));
     expect(effects.mutated.some((entry) => entry.path === join(home, "left", "config"))).toBe(false);
     expect(readFileSync(join(home, "left", "config"), "utf8")).toBe("unrelated\n");
     const deleted = effects.deleted.find((entry) => entry.path === join(home, "to-delete.txt"))!;
     expect(deleted.beforeBlob).toBeDefined();
-    expect(new TextDecoder().decode(journal.beforeImages!.get(deleted.beforeBlob!))).toBe("gone\n");
+    expect(new TextDecoder().decode(journal.beforeImages!.get(deleted.beforeBlob!) as Uint8Array)).toBe("gone\n");
 
     // Nothing outside the observe root may be attributed, even though strace saw the whole
     // installer tree (bash startup, dynamic linking) run outside it.

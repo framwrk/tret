@@ -118,9 +118,25 @@ recognition evidence. Recognized scopes persist when an explicitly approved
 launcher is removed from a legacy record.
 
 Native application supports regular files, symlinks and empty directories. Restore
-supports regular-file bytes and ordinary permission bits under an existing parent.
+supports four recorded sources under an existing parent:
+
+- Regular-file before-image bytes, with ordinary permission bits.
+- A symlink's recorded link text.
+- An empty directory with its recorded permission bits.
+- A permission-bit change on the same file or directory, applied in place.
+
+A replacement is staged privately and published with a no-replace rename, so a
+symlink, file or empty directory can replace an installed file or symlink of
+another type. A directory is never replaced, because its contents would have to
+move. Only its mode is restored in place, after its identity is verified. A file's
+mode is restored in place only when both window fingerprints prove its content
+did not change. A restored directory's children need their own approvals once
+the parent exists again, so cleanup of a removed tree can take several rounds.
 Missing parents, hard-link aliases, special nodes and special permission bits are
-refused. Native metadata handles use Linux O_PATH or Darwin O_EVTONLY/O_SYMLINK;
+refused. Restoration reads back what it wrote, so a recorded mode that denies the
+owner read access (or search, for a directory) stays detect-only, and approval
+refuses an in-place mode change on an object whose current mode denies it. Ownership, ACLs, extended attributes, timestamps and hard-link
+relationships are not restored. Native metadata handles use Linux O_PATH or Darwin O_EVTONLY/O_SYMLINK;
 content is read only after regular-file inspection and descriptor revalidation.
 Private staging and pinned parents protect names/object identity; they do not
 freeze writes through existing descriptors or sandbox hostile same-user processes.

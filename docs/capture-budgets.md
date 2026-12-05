@@ -58,8 +58,14 @@ names. These reporting limits do not suppress effects or change their authority.
 The same report is retained in records and recovery evidence and shown by inspect.
 
 Regular-file fingerprints use 64 KiB streaming reads independently of backup
-size. Before-images use the same read chunks into an allocation bounded by both
-the per-file limit and remaining aggregate backup bytes. Final symlinks, special
+size. Install before-images use the same 64 KiB chunks and stream into an
+exclusively created owner-only staging file in the blob directory while they are
+hashed, so capture does not hold their bytes in memory. Each one is bounded by
+both the per-file limit and remaining aggregate backup bytes. Before the installer
+runs, the store hashes the exact staged object again and publishes it under its
+content address by rename. Unpublished staged files are removed when the window
+closes. An interrupted run leaves temporary files that the blob sweep removes.
+Restoring a before-image still loads at most one per-file limit of bytes. Final symlinks, special
 nodes, files that grow/shrink, and identity/mode/timestamp changes during a read
 are refused. An EOF probe rejects pseudo-files whose stat size understates their
 content; a completely exhausted byte budget cannot verify EOF. These checks do
@@ -83,7 +89,9 @@ Diagnostics are bounded. Development-only fanotify injection also bounds incomin
 bytes, lines and retained metadata.
 
 Blob writes hold the operation lease, count existing regular objects and staging
-bytes, and refuse new content when full. Deduplication at the ceiling still works.
+bytes, and refuse new content when full. Staged before-images are counted once,
+when they are published, so staging can briefly exceed the store limit by at most
+the aggregate backup budget before publication is refused. Deduplication at the ceiling still works.
 Retained evidence is never evicted to make room; unknown object types refuse the
 quota calculation. Quota enumeration uses bounded buffers and an active time
 limit; capture node/metadata caps do not limit the number of retained blobs.

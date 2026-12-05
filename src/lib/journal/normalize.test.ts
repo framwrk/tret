@@ -231,7 +231,7 @@ describe("journal normalization: mutation and deletion", () => {
   test("removing a pre-existing directory records a deletion", () => {
     const effects = normalize([{ type: "rmdir", path: "/home/.mytool/cache", before: { kind: "directory" } }]);
 
-    expect(effects.deleted).toEqual([{ path: "/home/.mytool/cache" }]);
+    expect(effects.deleted).toEqual([{ path: "/home/.mytool/cache", kind: "directory" }]);
   });
 
   test("chmod on a pre-existing file records a non-restorable mutation", () => {
@@ -257,6 +257,55 @@ describe("journal normalization: mutation and deletion", () => {
     expect(effects.owned).toEqual([{ path: "/home/.mytool/bin/mytool", kind: "file", installedHash: HASH_A }]);
     expect(effects.mutated).toEqual([]);
     expect(effects.diagnostics).toEqual([]);
+  });
+});
+
+describe("journal normalization: node-type before-state", () => {
+  test("a removed symlink keeps its link text without content fields", () => {
+    const effects = normalize([
+      { type: "unlink", path: "/home/.local/bin/tool", before: { kind: "symlink", target: "../share/tool/bin", mode: 0o755 } },
+    ]);
+    expect(effects.deleted).toEqual([{ path: "/home/.local/bin/tool", kind: "symlink", linkTarget: "../share/tool/bin" }]);
+  });
+
+  test("a removed directory keeps its permission bits", () => {
+    const effects = normalize([{ type: "rmdir", path: "/home/.tool", before: { kind: "directory", mode: 0o750 } }]);
+    expect(effects.deleted).toEqual([{ path: "/home/.tool", kind: "directory", mode: 0o750 }]);
+  });
+
+  test("a symlink with unknown link text keeps its kind but no restorable target", () => {
+    const effects = normalize([{ type: "unlink", path: "/home/link", before: { kind: "symlink", target: "" } }]);
+    expect(effects.deleted).toEqual([{ path: "/home/link", kind: "symlink" }]);
+  });
+
+  test("a retargeted symlink records both link texts", () => {
+    const effects = normalize([
+      { type: "unlink", path: "/home/link", before: { kind: "symlink", target: "/old" } },
+      { type: "symlink", path: "/home/link", target: "/new", after: { kind: "symlink", target: "/new" } },
+    ]);
+    expect(effects.mutated).toEqual([
+      { path: "/home/link", kind: "symlink", linkTarget: "/old", installedKind: "symlink", installedLinkTarget: "/new" },
+    ]);
+  });
+
+  test("a file replaced by a symlink keeps the file before-state and the installed link text", () => {
+    const effects = normalize(
+      [
+        { type: "unlink", path: "/home/conf", before: { kind: "file", hash: HASH_A, size: 3, mode: 0o640 } },
+        { type: "symlink", path: "/home/conf", target: "/etc/conf", after: { kind: "symlink", target: "/etc/conf" } },
+      ],
+      { backups: { enabled: true, sizeLimitBytes: 1024 }, availableBeforeImages: new Set([HASH_A]) },
+    );
+    expect(effects.mutated).toEqual([
+      { path: "/home/conf", beforeHash: HASH_A, mode: 0o640, beforeBlob: HASH_A, installedKind: "symlink", installedLinkTarget: "/etc/conf" },
+    ]);
+  });
+
+  test("a directory mode change records the prior mode and an installed directory", () => {
+    const effects = normalize([
+      { type: "chmod", path: "/home/.tool", nodeKind: "directory", before: { mode: 0o700 }, after: { mode: 0o777 } },
+    ]);
+    expect(effects.mutated).toEqual([{ path: "/home/.tool", kind: "directory", mode: 0o700, installedKind: "directory" }]);
   });
 });
 

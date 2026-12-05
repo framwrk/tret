@@ -81,6 +81,10 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
   const resolved = new Map<AbsolutePath, AbsolutePath>();
   const lastRemovals = new Set<AbsolutePath>();
   const movedDirectories = new Map<AbsolutePath, Set<AbsolutePath>>();
+  // Names whose window-start object was removed or moved away; a later subtree move must not revive them.
+  const vacated = new Set<AbsolutePath>();
+  // Directories whose every descendant is tracked by `live`: created in the window or moved with lineage.
+  const liveSubtrees = new Set<AbsolutePath>();
   let seq = input.state?.nextSequence ?? 0;
 
   const ordered = traced.records
@@ -139,15 +143,18 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
       const after = to ? await sampledNode(inspector, to) : undefined;
       const directory = [before, destinationBefore, sourceAfter, after].some(node => node?.kind === "directory");
       const selfRename = from !== undefined && from === to && record.semantics !== "uncertain";
+      const lineage = !selfRename && from && to && directory && record.semantics === undefined && sourceAfter === null
+        ? await subtreeLineage(from, to)
+        : undefined;
       if (!selfRename) {
         if (from) lastRemovals.delete(from);
         if (to) lastRemovals.delete(to);
-        if (directory && !input.metadataOnly) {
+        if (directory && !input.metadataOnly && !lineage) {
           if (from) rememberDirectory(from, to);
           if (to) rememberDirectory(to, from);
         }
       }
-      const uncertain = !selfRename && (!from || !to || record.semantics === "uncertain" || directory ||
+      const uncertain = !selfRename && !lineage && (!from || !to || record.semantics === "uncertain" || directory ||
         (record.semantics !== "exchange" && sourceAfter !== null));
       if (uncertain || record.semantics === "exchange") {
         if (uncertain) note(directory ? "directory rename lineage is uncertain; known descendants require reconciliation" :
@@ -168,6 +175,19 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
           pid: record.pid, at: record.at });
         live.delete(from!);
         live.set(to!, wasCreated ? "created" : "existing");
+        vacated.add(from!);
+        vacated.delete(to!);
+        if (liveSubtrees.delete(from!) || lineage) liveSubtrees.add(to!);
+        for (const move of lineage ?? []) {
+          push({ type: "rename", from: move.from, to: move.to, subtree: true, before: move.before, destinationBefore: null,
+            after: move.after, pid: record.pid, at: record.at });
+          const kind = live.get(move.from);
+          live.delete(move.from);
+          live.set(move.to, kind ?? "existing");
+          vacated.add(move.from);
+          vacated.delete(move.to);
+          if (liveSubtrees.delete(move.from) || move.before?.kind === "directory") liveSubtrees.add(move.to);
+        }
       }
       continue;
     }
@@ -184,8 +204,14 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
     }
     const target = { ...record, path: check.paths[0]! };
 
-    if (target.op !== "unlink" && target.op !== "rmdir" && (target.op !== "open" || target.created || target.truncated))
+    if (target.op !== "unlink" && target.op !== "rmdir" && (target.op !== "open" || target.created || target.truncated)) {
       lastRemovals.delete(target.path);
+      if (target.op !== "write" && target.op !== "chmod") vacated.delete(target.path);
+    }
+    if (target.op === "unlink" || target.op === "rmdir") {
+      vacated.add(target.path);
+      liveSubtrees.delete(target.path);
+    }
     switch (target.op) {
       case "open": {
         const existed = existedBefore(target.path, baseline, live);
@@ -229,11 +255,18 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
       case "rmdir": {
         lastRemovals.add(target.path);
         live.delete(target.path);
-        push({ type: "rmdir", path: target.path, before: { kind: "directory" }, pid: target.pid, at: target.at });
+        const prior = baselineNode(baseline, target.path);
+        push({ type: "rmdir", path: target.path, before: prior?.kind === "directory" ? prior : { kind: "directory" }, pid: target.pid, at: target.at });
         break;
       }
       case "chmod": {
-        push({ type: "chmod", path: target.path, after: { mode: target.mode }, pid: target.pid, at: target.at });
+        // Window-start mode comes from the baseline only for an object that existed before the window.
+        const prior = live.get(target.path) === "created" ? undefined : baselineNode(baseline, target.path);
+        const priorMode = prior && prior.kind !== "unknown" ? prior.mode : undefined;
+        push({ type: "chmod", path: target.path,
+          ...(prior?.kind === "directory" ? { nodeKind: "directory" as const } : {}),
+          ...(priorMode === undefined ? {} : { before: { mode: priorMode } }),
+          after: { mode: target.mode }, pid: target.pid, at: target.at });
         break;
       }
       case "symlink": {
@@ -251,6 +284,7 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
         const after: DirectoryMetadata =
           info.kind === "directory" ? { kind: "directory", mode: info.mode } : { kind: "directory" };
         live.set(target.path, "created");
+        liveSubtrees.add(target.path);
         push({ type: "mkdir", path: target.path, after, pid: target.pid, at: target.at });
         break;
       }
@@ -301,6 +335,43 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
         push({ type: "observation", path: target, reason: "rename-descendant", before, after });
       }
     }
+  }
+
+  /**
+   * Per-descendant moves for an ordinary directory rename, or undefined when lineage is unknown.
+   * The source must be a directory created in this window or one whose whole window-start subtree
+   * was enumerated. No earlier uncertain move may overlap either endpoint, and every moved name
+   * must remain an included, non-private path.
+   */
+  async function subtreeLineage(from: AbsolutePath, to: AbsolutePath) {
+    if (input.metadataOnly) return undefined;
+    const overlaps = (path: AbsolutePath) => [...movedDirectories.keys()].some((moved) =>
+      moved === path || moved.startsWith(`${path}/`) || path.startsWith(`${moved}/`));
+    if (overlaps(from) || overlaps(to)) return undefined;
+    const tracked = liveSubtrees.has(from);
+    if (!tracked && (live.get(from) === "created" || baseline.kind(from) !== "directory" || baseline.subtreeComplete?.(from) !== true))
+      return undefined;
+    const prefix = `${from}/`;
+    const sources = new Set<AbsolutePath>();
+    if (!tracked) for (const path of baseline.paths?.() ?? []) {
+      input.budget?.check();
+      if (path.startsWith(prefix) && (!vacated.has(path) || live.has(path))) sources.add(path);
+    }
+    for (const path of live.keys()) if (path.startsWith(prefix)) sources.add(path);
+    const moves: { from: AbsolutePath; to: AbsolutePath; before?: NodeMetadata; after: NodeMetadata | null }[] = [];
+    for (const source of [...sources].sort()) {
+      input.budget?.check();
+      const checked = await checkPaths([to + source.slice(from.length)], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      if (checked.kind !== "ok") return undefined;
+      const destination = checked.paths[0]!;
+      moves.push({
+        from: source,
+        to: destination,
+        ...(live.get(source) === "created" ? {} : { before: baselineNode(baseline, source) ?? { kind: "unknown" as const } }),
+        after: await sampledNode(inspector, destination),
+      });
+    }
+    return moves;
   }
 
   function rememberDirectory(path: AbsolutePath, peer: AbsolutePath | undefined) {

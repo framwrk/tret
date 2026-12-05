@@ -322,7 +322,13 @@ function writeEvent(before: ScopedNode, after: ScopedNode): JournalEventInput {
 }
 
 function modeEvent(before: ScopedNode, after: ScopedNode): JournalEventInput {
-  return { type: "chmod", path: after.path, before: { mode: before.mode }, after: { mode: after.mode } };
+  return {
+    type: "chmod",
+    path: after.path,
+    ...(after.kind === "directory" ? { nodeKind: "directory" as const } : {}),
+    before: { mode: before.mode },
+    after: { mode: after.mode },
+  };
 }
 
 /** File metadata; `hash` is included only when the file was hashed (created or stamp-changed). */
