@@ -15,7 +15,7 @@ const options: Record<string, readonly string[]> = {
   list: [],
   find: [],
   forget: [],
-  inspect: [],
+  inspect: ["--all"],
   unclaim: [],
   help: [],
 };

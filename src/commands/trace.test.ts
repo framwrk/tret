@@ -2,7 +2,7 @@ import type { CaptureBackend, CaptureSession } from "../lib/capture/backend";
 import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { mergeTraceEffects, trace } from "./trace";
+import { formatAddedOwned, mergeTraceEffects, trace } from "./trace";
 import { FakeCaptureBackend } from "../lib/capture/fake";
 import { FileStorage } from "../lib/store";
 import type { NormalizedEffects } from "../lib/capture/normalize";
@@ -265,6 +265,56 @@ describe("mergeTraceEffects", () => {
       { path: "/h/b", reason: "already-tracked" },
     ]);
     expect(result.added.mutated.map((entry) => entry.path)).toEqual(["/h/b", "/h/c"]);
+  });
+});
+
+describe("formatAddedOwned", () => {
+  test("collapses a root the trace added", () => {
+    const added = [
+      { path: "/h/.pi", kind: "directory" as const },
+      { path: "/h/.pi/one", kind: "file" as const },
+      { path: "/h/.pi/two", kind: "file" as const },
+    ];
+    const lines = formatAddedOwned(added, record({ owned: added }));
+
+    expect(lines).toEqual([
+      "\t\t/h/.pi (directory; 2 owned paths inside: 2 files)",
+      "\t\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+    ]);
+  });
+
+  test("marks a root that was already tracked before the trace", () => {
+    const existing = { path: "/h/.pi", kind: "directory" as const };
+    const added = [
+      { path: "/h/.pi/one", kind: "file" as const },
+      { path: "/h/.pi/two", kind: "file" as const },
+    ];
+    const lines = formatAddedOwned(added, record({ owned: [existing, ...added] }));
+
+    expect(lines).toEqual([
+      "\t\t/h/.pi (directory, already tracked; 2 new owned paths inside: 2 files)",
+      "\t\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+    ]);
+  });
+
+  test("keeps an unknown candidate under its root instead of folding it into the count", () => {
+    const added = [
+      { path: "/h/.pi", kind: "directory" as const },
+      { path: "/h/.pi/known", kind: "file" as const },
+      { path: "/h/.pi/known-two", kind: "file" as const },
+      { path: "/h/.pi/special", kind: "unknown" as const },
+    ];
+
+    expect(formatAddedOwned(added, record({ owned: added }))).toEqual([
+      "\t\t/h/.pi (directory; 3 owned paths inside: 2 files, 1 unknown)",
+      "\t\t\t/h/.pi/special (unknown)",
+      "\t\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+    ]);
+  });
+
+  test("leaves a single added path as its own line", () => {
+    const added = [{ path: "/h/.local/bin/pi", kind: "symlink" as const }];
+    expect(formatAddedOwned(added, record({ owned: added }))).toEqual(["\t\t/h/.local/bin/pi (symlink)"]);
   });
 });
 

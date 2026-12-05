@@ -402,6 +402,234 @@ describe("buildInspectReport", () => {
     ]);
   });
 
+  test("does not collapse a recorded directory that the inspection observed as another kind", async () => {
+    const container = "/home/test/.pi/runtime";
+    const known = `${container}/known`;
+    const other = `${container}/other`;
+    const target = record({
+      name: "pi",
+      owned: [
+        { path: container, kind: "directory" },
+        { path: known, kind: "file", installedHash: h("a") },
+        { path: other, kind: "file", installedHash: h("b") },
+      ],
+      evidence: [
+        {
+          id: "evidence-known",
+          path: known,
+          section: "owned",
+          origin: "trace",
+          attribution: "observed",
+          beforeImage: "unavailable",
+          authority: "none",
+        },
+        {
+          id: "evidence-other",
+          path: other,
+          section: "owned",
+          origin: "trace",
+          attribution: "observed",
+          beforeImage: "unavailable",
+          authority: "none",
+        },
+      ],
+    });
+    const report = await buildInspectReport(target, [target], {
+      planner: fixedPlanner(plan()),
+      inspect: states({
+        [container]: { exists: true, kind: "symlink" },
+        [known]: { exists: true, kind: "file", hash: h("a") },
+        [other]: { exists: true, kind: "file", hash: h("b") },
+      }),
+      home: "/home/test",
+      executableExists: () => true,
+    });
+
+    // The runtime container is excluded from cleanup, so the planner reports no conflict for it.
+    expect(report.actions.some((action) => action.path === container)).toBe(false);
+    expect(report.retained).toContainEqual({ path: container, reason: "runtime-container" });
+
+    const lines = formatInspect(report);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+    expect(section).toEqual([
+      "owned paths",
+      `\t${container} (directory, present, no fingerprint to compare); on disk: symlink`,
+      `\t${known} (file, present, fingerprint matches)`,
+      `\t${other} (file, present, fingerprint matches)`,
+    ]);
+
+    // The observed kind stays out of the JSON shape.
+    expect(report.owned).toEqual([
+      { path: container, kind: "directory", exists: true },
+      { path: known, kind: "file", exists: true, matchesInstalled: true },
+      { path: other, kind: "file", exists: true, matchesInstalled: true },
+    ]);
+  });
+
+  test("does not collapse a recorded directory whose present type cannot be verified", async () => {
+    const container = "/home/test/.pi/runtime";
+    const known = `${container}/known`;
+    const other = `${container}/other`;
+    const target = record({
+      name: "pi",
+      owned: [
+        { path: container, kind: "directory" },
+        { path: known, kind: "file", installedHash: h("a") },
+        { path: other, kind: "file", installedHash: h("b") },
+      ],
+      evidence: [
+        {
+          id: "evidence-known",
+          path: known,
+          section: "owned",
+          origin: "trace",
+          attribution: "observed",
+          beforeImage: "unavailable",
+          authority: "none",
+        },
+        {
+          id: "evidence-other",
+          path: other,
+          section: "owned",
+          origin: "trace",
+          attribution: "observed",
+          beforeImage: "unavailable",
+          authority: "none",
+        },
+      ],
+    });
+    const report = await buildInspectReport(target, [target], {
+      planner: fixedPlanner(plan()),
+      inspect: states({
+        // A FIFO or another unsupported node type: present, but no verifiable kind.
+        [container]: { exists: true },
+        [known]: { exists: true, kind: "file", hash: h("a") },
+        [other]: { exists: true, kind: "file", hash: h("b") },
+      }),
+      home: "/home/test",
+      executableExists: () => true,
+    });
+
+    expect(report.actions.some((action) => action.path === container)).toBe(false);
+
+    const lines = formatInspect(report);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+    expect(section).toEqual([
+      "owned paths",
+      `\t${container} (directory, present, no fingerprint to compare); on disk: unknown`,
+      `\t${known} (file, present, fingerprint matches)`,
+      `\t${other} (file, present, fingerprint matches)`,
+    ]);
+
+    // The observed kind stays out of the JSON shape.
+    expect(report.owned).toEqual([
+      { path: container, kind: "directory", exists: true },
+      { path: known, kind: "file", exists: true, matchesInstalled: true },
+      { path: other, kind: "file", exists: true, matchesInstalled: true },
+    ]);
+  });
+
+  test("shows the observed kind on standalone rows when the parent stays flat", async () => {
+    const parent = "/home/test/.pi";
+    const healthy = `${parent}/healthy`;
+    const changed = `${parent}/agent`;
+    const nested = `${changed}/one`;
+    const target = record({
+      name: "pi",
+      owned: [
+        { path: parent, kind: "directory" },
+        { path: healthy, kind: "file", installedHash: h("a") },
+        { path: changed, kind: "directory" },
+        { path: nested, kind: "file", installedHash: h("c") },
+      ],
+    });
+    const report = await buildInspectReport(target, [target], {
+      planner: fixedPlanner(plan()),
+      inspect: states({
+        [parent]: { exists: true, kind: "directory" },
+        [healthy]: { exists: true, kind: "file", hash: h("a") },
+        [changed]: { exists: true, kind: "symlink" },
+        [nested]: { exists: true, kind: "file", hash: h("c") },
+      }),
+      home: "/home/test",
+      executableExists: () => true,
+    });
+
+    const lines = formatInspect(report);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+    expect(section).toEqual([
+      "owned paths",
+      `\t${parent} (directory, present, no fingerprint to compare)`,
+      `\t${healthy} (file, present, fingerprint matches)`,
+      `\t${changed} (directory, present, no fingerprint to compare); on disk: symlink`,
+      `\t${nested} (file, present, fingerprint matches)`,
+    ]);
+    expect(section.some((line) => line.includes("collapsed under"))).toBe(false);
+
+    // `--all` keeps its previous flat format, with no observed-kind suffix.
+    expect(formatInspect(report, { all: true }).join("\n")).not.toContain("on disk:");
+    expect(report.owned).toEqual([
+      { path: parent, kind: "directory", exists: true },
+      { path: healthy, kind: "file", exists: true, matchesInstalled: true },
+      { path: changed, kind: "directory", exists: true },
+      { path: nested, kind: "file", exists: true, matchesInstalled: true },
+    ]);
+  });
+
+  test("lists a changed-kind child's descendants and shows the kind found on disk", async () => {
+    const parent = "/home/test/.pi";
+    const healthyOne = `${parent}/healthy-one`;
+    const healthyTwo = `${parent}/healthy-two`;
+    const changed = `${parent}/agent`;
+    const nestedOne = `${changed}/one`;
+    const nestedTwo = `${changed}/two`;
+    const target = record({
+      name: "pi",
+      owned: [
+        { path: parent, kind: "directory" },
+        { path: healthyOne, kind: "file", installedHash: h("a") },
+        { path: healthyTwo, kind: "file", installedHash: h("b") },
+        { path: changed, kind: "directory" },
+        { path: nestedOne, kind: "file", installedHash: h("c") },
+        { path: nestedTwo, kind: "file", installedHash: h("d") },
+      ],
+    });
+    const report = await buildInspectReport(target, [target], {
+      planner: fixedPlanner(plan()),
+      inspect: states({
+        [parent]: { exists: true, kind: "directory" },
+        [healthyOne]: { exists: true, kind: "file", hash: h("a") },
+        [healthyTwo]: { exists: true, kind: "file", hash: h("b") },
+        [changed]: { exists: true, kind: "symlink" },
+        [nestedOne]: { exists: true, kind: "file", hash: h("c") },
+        [nestedTwo]: { exists: true, kind: "file", hash: h("d") },
+      }),
+      home: "/home/test",
+      executableExists: () => true,
+    });
+
+    const lines = formatInspect(report);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+    expect(section).toEqual([
+      "owned paths",
+      `\t${parent} (directory, present; 3 owned paths inside: 2 files, 1 directory; 2 fingerprints match; 2 more listed under changed paths)`,
+      `\t\t${changed} (directory, present, no fingerprint to compare); on disk: symlink`,
+      `\t\t${nestedOne} (file, present, fingerprint matches)`,
+      `\t\t${nestedTwo} (file, present, fingerprint matches)`,
+      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; add --all to list them",
+    ]);
+
+    // The observed kind and nested attention stay out of the JSON shape.
+    expect(report.owned).toEqual([
+      { path: parent, kind: "directory", exists: true },
+      { path: healthyOne, kind: "file", exists: true, matchesInstalled: true },
+      { path: healthyTwo, kind: "file", exists: true, matchesInstalled: true },
+      { path: changed, kind: "directory", exists: true },
+      { path: nestedOne, kind: "file", exists: true, matchesInstalled: true },
+      { path: nestedTwo, kind: "file", exists: true, matchesInstalled: true },
+    ]);
+  });
+
   test("does not modify the record or the records list it is given", async () => {
     const target = record({
       owned: [{ path: "/h/owned", kind: "file", installedHash: h("a") }],
@@ -515,6 +743,167 @@ describe("formatInspect", () => {
   test("omits the url line when the record has no url", () => {
     const lines = formatInspect(sampleReport({ url: "" }));
     expect(lines.some((line) => line.startsWith("url "))).toBe(false);
+  });
+
+  test("collapses a fully owned directory into one summary line and a footer", () => {
+    const target = sampleReport({
+      owned: [
+        { path: "/h/.local/bin/pi", kind: "symlink", exists: true },
+        { path: "/h/.pi", kind: "directory", exists: true },
+        { path: "/h/.pi/agent", kind: "directory", exists: true },
+        { path: "/h/.pi/agent/sessions", kind: "directory", exists: true },
+        { path: "/h/.pi/agent/sessions/one.jsonl", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/agent/sessions/two.jsonl", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/config.json", kind: "file", exists: true, matchesInstalled: true },
+      ],
+      counts: { owned: 7, mutated: 0, deleted: 0, removable: 1, restorable: 0 },
+      actions: [],
+    });
+
+    const lines = formatInspect(target);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+
+    expect(section).toEqual([
+      "owned paths",
+      "\t/h/.local/bin/pi (symlink, present, no fingerprint to compare)",
+      "\t/h/.pi (directory, present; 5 owned paths inside: 3 files, 2 directories; 3 fingerprints match)",
+      "\t5 paths collapsed under 1 directory; approvals and cleanup still apply per path; add --all to list them",
+    ]);
+  });
+
+  test("lists absent, changed, unknown and conflicted descendants under their root", () => {
+    const target = sampleReport({
+      owned: [
+        { path: "/h/.pi", kind: "directory", exists: true },
+        { path: "/h/.pi/one", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/two", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/absent", kind: "file", exists: false },
+        { path: "/h/.pi/changed", kind: "file", exists: true, matchesInstalled: false },
+        { path: "/h/.pi/mystery", kind: "unknown", exists: true },
+        { path: "/h/.pi/shared", kind: "file", exists: true, matchesInstalled: true },
+      ],
+      actions: [
+        { path: "/h/.pi/one", action: "conflict", reason: "unapproved" },
+        { path: "/h/.pi/shared", action: "conflict", reason: "shared-owner" },
+      ],
+      counts: { owned: 7, mutated: 0, deleted: 0, removable: 0, restorable: 0 },
+    });
+
+    const lines = formatInspect(target);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+
+    expect(section).toEqual([
+      "owned paths",
+      "\t/h/.pi (directory, present; 6 owned paths inside: 5 files, 1 unknown; 3 fingerprints match, 1 changed, 1 absent)",
+      "\t\t/h/.pi/absent (file, absent)",
+      "\t\t/h/.pi/changed (file, present, fingerprint changed)",
+      "\t\t/h/.pi/mystery (unknown, present, no fingerprint to compare)",
+      "\t\t/h/.pi/shared (file, present, fingerprint matches); uninstall conflict: shared-owner",
+      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; add --all to list them",
+    ]);
+  });
+
+  test("--all reproduces the flat owned list and leaves the uninstall section unchanged", () => {
+    const target = sampleReport({
+      owned: [
+        { path: "/h/.local/bin/pi", kind: "symlink", exists: true },
+        { path: "/h/.pi", kind: "directory", exists: true },
+        { path: "/h/.pi/agent", kind: "directory", exists: true },
+        { path: "/h/.pi/agent/sessions", kind: "directory", exists: true },
+        { path: "/h/.pi/agent/sessions/one.jsonl", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/agent/sessions/two.jsonl", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/config.json", kind: "file", exists: true, matchesInstalled: true },
+      ],
+      counts: { owned: 7, mutated: 0, deleted: 0, removable: 1, restorable: 0 },
+    });
+
+    const defaultLines = formatInspect(target);
+    const allLines = formatInspect(target, { all: true });
+    const section = allLines.slice(allLines.indexOf("owned paths"), allLines.indexOf("what uninstall would do"));
+
+    expect(section).toEqual([
+      "owned paths",
+      "\t/h/.local/bin/pi (symlink, present, no fingerprint to compare)",
+      "\t/h/.pi (directory, present, no fingerprint to compare)",
+      "\t/h/.pi/agent (directory, present, no fingerprint to compare)",
+      "\t/h/.pi/agent/sessions (directory, present, no fingerprint to compare)",
+      "\t/h/.pi/agent/sessions/one.jsonl (file, present, fingerprint matches)",
+      "\t/h/.pi/agent/sessions/two.jsonl (file, present, fingerprint matches)",
+      "\t/h/.pi/config.json (file, present, fingerprint matches)",
+    ]);
+    expect(allLines.slice(allLines.indexOf("what uninstall would do"))).toEqual(
+      defaultLines.slice(defaultLines.indexOf("what uninstall would do")),
+    );
+  });
+
+  test("keeps a root flat when every descendant needs attention", () => {
+    const target = sampleReport({
+      owned: [
+        { path: "/h/.pi", kind: "directory", exists: true },
+        { path: "/h/.pi/one", kind: "file", exists: false },
+        { path: "/h/.pi/two", kind: "file", exists: false },
+      ],
+      counts: { owned: 3, mutated: 0, deleted: 0, removable: 1, restorable: 0 },
+      actions: [],
+    });
+
+    const lines = formatInspect(target);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+
+    expect(section).toEqual([
+      "owned paths",
+      "\t/h/.pi (directory, present, no fingerprint to compare)",
+      "\t/h/.pi/one (file, absent)",
+      "\t/h/.pi/two (file, absent)",
+    ]);
+    expect(section.some((line) => line.includes("collapsed under"))).toBe(false);
+  });
+
+  test("keeps a root expanded when its own uninstall conflict needs attention", () => {
+    const target = sampleReport({
+      owned: [
+        { path: "/h/.pi", kind: "directory", exists: true },
+        { path: "/h/.pi/one", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/two", kind: "file", exists: true, matchesInstalled: true },
+      ],
+      actions: [{ path: "/h/.pi", action: "conflict", reason: "shared-owner" }],
+      counts: { owned: 3, mutated: 0, deleted: 0, removable: 0, restorable: 0 },
+    });
+
+    const lines = formatInspect(target);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+
+    expect(section).toEqual([
+      "owned paths",
+      "\t/h/.pi (directory, present, no fingerprint to compare)",
+      "\t/h/.pi/one (file, present, fingerprint matches)",
+      "\t/h/.pi/two (file, present, fingerprint matches)",
+    ]);
+    expect(section.some((line) => line.includes("collapsed under"))).toBe(false);
+  });
+
+  test("matches conflicts case-insensitively and still lists the affected member under the root", () => {
+    const target = sampleReport({
+      caseSensitive: false,
+      owned: [
+        { path: "/H/Pi", kind: "directory", exists: true },
+        { path: "/H/Pi/One", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/H/Pi/Two", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/H/Pi/Shared", kind: "file", exists: true, matchesInstalled: true },
+      ],
+      actions: [{ path: "/h/pi/shared", action: "conflict", reason: "shared-owner" }],
+      counts: { owned: 4, mutated: 0, deleted: 0, removable: 0, restorable: 0 },
+    });
+
+    const lines = formatInspect(target);
+    const section = lines.slice(lines.indexOf("owned paths"), lines.indexOf("what uninstall would do"));
+
+    expect(section).toEqual([
+      "owned paths",
+      "\t/H/Pi (directory, present; 3 owned paths inside: 3 files; 3 fingerprints match)",
+      "\t\t/H/Pi/Shared (file, present, fingerprint matches); uninstall conflict: shared-owner",
+      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; add --all to list them",
+    ]);
   });
 
   test("describes absent, unfingerprinted, and changed owned paths distinctly", () => {
@@ -696,6 +1085,51 @@ describe("inspect CLI", () => {
     // Read-only: the records file is byte-identical and the tracked file was not touched.
     expect(readRecordsRaw(home)).toBe(recordsBefore);
     expect(readFileSync(binary, "utf8")).toBe(binaryBefore);
+  });
+
+  test("--all restores the flat list and JSON is identical with and without it", async () => {
+    const home = makeHome();
+    const executable = join(home, ".local", "bin", "pi");
+    const root = join(home, ".pi");
+    const agent = join(root, "agent");
+    mkdirSync(join(home, ".local", "bin"), { recursive: true });
+    mkdirSync(agent, { recursive: true });
+    writeFileSync(executable, "#!/bin/sh\n");
+    writeFileSync(join(agent, "one"), "one");
+    writeFileSync(join(agent, "two"), "two");
+    writeRecords(home, [
+      record({
+        name: "pi",
+        executable,
+        owned: [
+          { path: executable, kind: "file", installedHash: sha256("#!/bin/sh\n") },
+          { path: root, kind: "directory" },
+          { path: agent, kind: "directory" },
+          { path: join(agent, "one"), kind: "file", installedHash: sha256("one") },
+          { path: join(agent, "two"), kind: "file", installedHash: sha256("two") },
+        ],
+      }),
+    ]);
+
+    const collapsed = await runCliResult(["inspect", "pi"], home);
+    expect(collapsed.code).toBe(0);
+    const output = `${collapsed.stdout}\n${collapsed.stderr}`;
+    const section = output.slice(output.indexOf("owned paths"), output.indexOf("what uninstall would do"));
+    expect(section).toContain(`${root} (directory, present; 3 owned paths inside: 2 files, 1 directory; 2 fingerprints match)`);
+    expect(section).toContain("3 paths collapsed under 1 directory");
+    expect(section).not.toContain(join(agent, "one"));
+
+    const all = await runCliResult(["inspect", "pi", "--all"], home);
+    expect(all.code).toBe(0);
+    const allOutput = `${all.stdout}\n${all.stderr}`;
+    const allSection = allOutput.slice(allOutput.indexOf("owned paths"), allOutput.indexOf("what uninstall would do"));
+    expect(allSection).toContain(`${join(agent, "one")} (file, present, fingerprint matches)`);
+    expect(allSection).not.toContain("collapsed under");
+
+    const json = await runCliResult(["--json", "inspect", "pi"], home);
+    const jsonAll = await runCliResult(["--json", "inspect", "pi", "--all"], home);
+    expect(json.code).toBe(0);
+    expect(jsonAll.stdout).toBe(json.stdout);
   });
 
   test("JSON mode prints one parseable document with the whole report and a partial state", async () => {

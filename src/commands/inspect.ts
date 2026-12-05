@@ -11,6 +11,7 @@ import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../con
 import { RecoveryLimitError, RecoveryRetentionError } from "../lib/recovery-retention";
 import type { UninstallPlanner, UninstallVerification } from "../lib/uninstall-planner";
 import { VerifiedUninstallPlanner, inspectPath } from "../lib/uninstall-planner";
+import { collapseOwned, summarizeKinds } from "../lib/owned-tree";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
 import { operationMatches, operationSummary } from "../lib/operation-log";
@@ -102,6 +103,9 @@ export type InspectOptions = {
   executableExists?: (path: string) => boolean;
 };
 
+/** The kind each owned path had on disk when its report was built; never part of the JSON shape. */
+const observedOwnedKinds = new WeakMap<InspectReport, Map<string, OwnedKind>>();
+
 /** Builds the read-only report for one record; no disk state is changed. */
 export async function buildInspectReport(
   record: RecordV3,
@@ -115,8 +119,14 @@ export async function buildInspectReport(
     ...(options.getBlob ? { getBlob: options.getBlob } : {}),
   });
 
+  const observedKinds = new Map<string, OwnedKind>();
   const owned: InspectOwned[] = target.record.owned.map((entry) => {
     const verification = inspect(entry.path);
+    if (verification.exists) {
+      // A present path whose type cannot be verified must still need attention; a missing kind
+      // would otherwise look like an unchanged recorded directory.
+      observedKinds.set(record.caseSensitive ? entry.path : entry.path.toLowerCase(), verification.kind ?? "unknown");
+    }
     const matchesInstalled =
       verification.exists && entry.installedHash !== undefined ? verification.hash === entry.installedHash : undefined;
     return {
@@ -165,7 +175,7 @@ export async function buildInspectReport(
     }
   });
 
-  return {
+  const report: InspectReport = {
     id: record.id,
     name: record.name,
     source: record.source,
@@ -216,10 +226,12 @@ export async function buildInspectReport(
       restorable: actions.filter((action) => action.action === "restore").length,
     },
   };
+  observedOwnedKinds.set(report, observedKinds);
+  return report;
 }
 
 /** Renders the report as the human lines `tret inspect` prints. */
-export function formatInspect(report: InspectReport): string[] {
+export function formatInspect(report: InspectReport, options: { all?: boolean } = {}): string[] {
   const lines: string[] = [];
   lines.push(`record ${report.id}`);
   lines.push(
@@ -247,7 +259,8 @@ export function formatInspect(report: InspectReport): string[] {
   lines.push(`tracked ${report.counts.owned} owned, ${report.counts.mutated} mutated, ${report.counts.deleted} deleted`);
   if (report.owned.length > 0) {
     lines.push("owned paths");
-    for (const entry of report.owned) lines.push(`\t${describeOwned(entry)}`);
+    if (options.all) for (const entry of report.owned) lines.push(`\t${describeOwned(entry)}`);
+    else for (const line of formatOwnedPaths(report)) lines.push(line);
   }
   if (report.mutated.length > 0 || report.deleted.length > 0) {
     lines.push("changed since install");
@@ -283,7 +296,7 @@ export function formatInspect(report: InspectReport): string[] {
 }
 
 /** The command entry: resolve one record read-only, print its report, and exit without side effects. */
-export async function inspect(selector: string | undefined): Promise<void> {
+export async function inspect(selector: string | undefined, options: { all?: boolean } = {}): Promise<void> {
   if (!selector || selector.startsWith("--")) {
     fail("inspect-usage", "inspect requires a tool name or record id: tret inspect <tool>", EXIT_USAGE);
   }
@@ -320,7 +333,7 @@ export async function inspect(selector: string | undefined): Promise<void> {
   }
 
   log(`inspect ${report.name}`);
-  for (const line of formatInspect(report)) log(`\t${line}`);
+  for (const line of formatInspect(report, options)) log(`\t${line}`);
   for (const receipt of receipts) log(`\treceipt ${receipt.id} (${receipt.stage})`);
 }
 
@@ -353,6 +366,128 @@ function describeOwned(entry: InspectOwned): string {
   if (!entry.exists) return `${entry.path} (${entry.kind}, absent)`;
   if (entry.matchesInstalled === undefined) return `${entry.path} (${entry.kind}, present, no fingerprint to compare)`;
   return `${entry.path} (${entry.kind}, present, fingerprint ${entry.matchesInstalled ? "matches" : "changed"})`;
+}
+
+/** Human owned-path lines, folding fully owned directories unless the caller asked for `--all`. */
+function formatOwnedPaths(report: InspectReport): string[] {
+  const lines: string[] = [];
+  const formatting = ownedFormatting(report);
+  const groups = collapseOwned(report.owned, report, formatting.needsAttention);
+  let collapsed = 0;
+  let roots = 0;
+
+  for (const group of groups) {
+    if (group.kind === "single") {
+      lines.push(`\t${describeOwned(group.entry)}${observedSuffix(formatting, group.entry)}`);
+      continue;
+    }
+    roots++;
+    // Paths behind a changed-kind directory are listed on their own, but they are no longer
+    // counted as inside the collapsed parent.
+    const excluded = group.attention.filter((member) => formatting.underChangedKind(member.entry)).length;
+    const inside = [
+      ...group.members,
+      ...group.attention
+        .filter((member) => !formatting.underChangedKind(member.entry))
+        .map((member) => member.entry),
+    ];
+    lines.push(`\t${describeRoot(group.rootEntry ?? group.root, inside, excluded)}`);
+    for (const member of group.attention) {
+      const conflict = member.conflict === undefined ? "" : `; uninstall conflict: ${member.conflict}`;
+      lines.push(`\t\t${describeOwned(member.entry)}${conflict}${observedSuffix(formatting, member.entry)}`);
+    }
+    collapsed += group.members.length;
+  }
+
+  if (collapsed > 0) {
+    lines.push(
+      `\t${collapsed} ${collapsed === 1 ? "path" : "paths"} collapsed under ${roots} ${roots === 1 ? "directory" : "directories"}; approvals and cleanup still apply per path; add --all to list them`,
+    );
+  }
+  return lines;
+}
+
+type OwnedFormatting = {
+  needsAttention: (entry: InspectOwned) => { attention: boolean; conflict?: string };
+  observedKind: (entry: InspectOwned) => OwnedKind | undefined;
+  underChangedKind: (entry: InspectOwned) => boolean;
+};
+
+/** Shared human-formatting state: routine conflicts, observed kinds and changed-kind subtrees. */
+function ownedFormatting(report: InspectReport): OwnedFormatting {
+  // These reasons apply to nearly every path before approval; the plan section already lists them.
+  const routine = new Set(["unapproved", "not-empty", "scope-unverified"]);
+  const key = (path: string): string => (report.caseSensitive ? path : path.toLowerCase());
+  const conflicts = new Map<string, string>();
+  for (const action of report.actions) {
+    if (action.action !== "conflict" || action.reason === undefined || routine.has(action.reason)) continue;
+    conflicts.set(key(action.path), action.reason);
+  }
+  const observed = observedOwnedKinds.get(report);
+  const changedKinds = new Set<string>();
+  for (const entry of report.owned) {
+    const observedKind = observed?.get(key(entry.path));
+    if (observedKind !== undefined && observedKind !== entry.kind) changedKinds.add(key(entry.path));
+  }
+  const underChanged = (path: string): boolean => {
+    for (let current = key(path); ; ) {
+      const slash = current.lastIndexOf("/");
+      if (slash <= 0) return false;
+      current = current.slice(0, slash);
+      if (changedKinds.has(current)) return true;
+    }
+  };
+
+  return {
+    needsAttention(entry) {
+      const conflict = conflicts.get(key(entry.path));
+      const observedKind = observed?.get(key(entry.path));
+      return {
+        attention:
+          !entry.exists ||
+          entry.matchesInstalled === false ||
+          entry.kind === "unknown" ||
+          (observedKind !== undefined && observedKind !== entry.kind) ||
+          underChanged(entry.path) ||
+          conflict !== undefined,
+        ...(conflict === undefined ? {} : { conflict }),
+      };
+    },
+    observedKind(entry) {
+      return observed?.get(key(entry.path));
+    },
+    underChangedKind(entry) {
+      return underChanged(entry.path);
+    },
+  };
+}
+
+function describeRoot(root: InspectOwned, inside: InspectOwned[], excluded = 0): string {
+  const count = `${inside.length} owned ${inside.length === 1 ? "path" : "paths"} inside`;
+  const more = excluded === 0 ? "" : `; ${excluded} more listed under changed paths`;
+  return `${root.path} (directory, present; ${count}: ${summarizeKinds(inside)}; ${fingerprintSummary(inside)}${more})`;
+}
+
+/** The recorded kind is followed by what the inspection actually found when the two differ. */
+function observedSuffix(formatting: OwnedFormatting, entry: InspectOwned): string {
+  const observed = formatting.observedKind(entry);
+  return observed === undefined || observed === entry.kind ? "" : `; on disk: ${observed}`;
+}
+
+function fingerprintSummary(entries: InspectOwned[]): string {
+  const comparable = entries.filter((entry) => entry.matchesInstalled !== undefined);
+  const absent = entries.filter((entry) => !entry.exists).length;
+  const parts: string[] = [];
+  if (comparable.length === 0) {
+    parts.push("no fingerprints to compare");
+  } else {
+    const matches = comparable.filter((entry) => entry.matchesInstalled).length;
+    const changed = comparable.filter((entry) => entry.matchesInstalled === false).length;
+    parts.push(`${matches} fingerprint${matches === 1 ? " matches" : "s match"}`);
+    if (changed > 0) parts.push(`${changed} changed`);
+  }
+  if (absent > 0) parts.push(`${absent} absent`);
+  return parts.join(", ");
 }
 
 function describeChanged(entry: InspectChanged, kind: "mutated" | "deleted"): string {
