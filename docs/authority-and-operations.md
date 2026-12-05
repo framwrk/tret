@@ -133,7 +133,9 @@ mode is restored in place only when both window fingerprints prove its content
 did not change. A restored directory's children need their own approvals once
 the parent exists again, so cleanup of a removed tree can take several rounds.
 Missing parents, hard-link aliases, special nodes and special permission bits are
-refused. Ownership, ACLs, extended attributes, timestamps and hard-link
+refused. Restoration reads back what it wrote, so a recorded mode that denies the
+owner read access (or search, for a directory) stays detect-only, and approval
+refuses an in-place mode change on an object whose current mode denies it. Ownership, ACLs, extended attributes, timestamps and hard-link
 relationships are not restored. Native metadata handles use Linux O_PATH or Darwin O_EVTONLY/O_SYMLINK;
 content is read only after regular-file inspection and descriptor revalidation.
 Private staging and pinned parents protect names/object identity; they do not

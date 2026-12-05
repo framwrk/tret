@@ -26,6 +26,16 @@ describe("restore sources", () => {
       expect(restoreSourceOf(malformed)).toBeUndefined();
   });
 
+  test("modes the owner could not read back stay detect-only", () => {
+    expect(deletedRestoreSource({ path: "/a", kind: "directory", mode: 0o300 })).toBeUndefined();
+    expect(deletedRestoreSource({ path: "/a", kind: "directory", mode: 0o500 })).toEqual({ kind: "directory", mode: 0o500 });
+    expect(deletedRestoreSource({ path: "/a", beforeBlob: HASH, mode: 0o200 })).toBeUndefined();
+    expect(deletedRestoreSource({ path: "/a", beforeBlob: HASH, mode: 0o400 })).toEqual({ kind: "file", blob: HASH, mode: 0o400 });
+    expect(mutatedRestoreSource({ path: "/a", kind: "directory", mode: 0, installedKind: "directory" })).toBeUndefined();
+    expect(mutatedRestoreSource({ path: "/a", beforeHash: HASH, installedHash: HASH, mode: 0o000 })).toBeUndefined();
+    expect(mutatedRestoreSource({ path: "/a", beforeBlob: HASH, beforeHash: HASH, mode: 0o244 })).toBeUndefined();
+  });
+
   test("derive sources from record entries without inventing missing facts", () => {
     expect(deletedRestoreSource({ path: "/a", kind: "symlink" })).toBeUndefined();
     expect(deletedRestoreSource({ path: "/a", kind: "directory" })).toBeUndefined();

@@ -2,7 +2,7 @@ import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../con
 import { candidateEffects, observedRecord } from "../lib/records-v4";
 import { cleanupSnapshot, protectedCleanupPath } from "../lib/cleanup-authority";
 import { confirm, log } from "../lib/utilities";
-import { deletedRestoreSource, describeRestoreSource, mutatedRestoreSource } from "../lib/restore-source";
+import { deletedRestoreSource, describeRestoreSource, mutatedRestoreSource, ownerAccessible } from "../lib/restore-source";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
 import { FileStorage } from "../lib/store";
@@ -193,9 +193,12 @@ export async function approve(
       current.node &&
       (source.kind === "mode"
         ? current.node.kind !== (mutation?.kind === "directory" ? "directory" : "file")
-        : current.node.kind !== "file" && current.node.kind !== "symlink")
+        : current.node.kind !== "file" && (current.node.kind !== "symlink" || mutation?.installedKind !== "symlink"))
     )
       fail("approve-type", "restoring this node type requires manual reconciliation", EXIT_BLOCKED);
+    // Verification reads the object, so a mode its owner cannot read could never be confirmed.
+    if (source.kind === "mode" && current.node && !ownerAccessible(current.node.kind, current.node.mode))
+      fail("approve-type", "the current mode denies its owner the access verification needs; reconcile manually", EXIT_BLOCKED);
     if (source.kind === "mode" && current.node?.kind === "file" && mutation?.installedHash !== current.hash)
       fail("approve-modified", "the current file differs from its recorded fingerprint; existing evidence was preserved", EXIT_BLOCKED);
     if (selected.section === "mutated" && mutation?.installedKind === undefined && mutation?.installedHash === undefined) {

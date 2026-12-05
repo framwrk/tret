@@ -28,11 +28,21 @@ export type NativeRestoreSource =
 const ordinaryMode = (mode: unknown): mode is number => Number.isInteger(mode) && (mode as number) >= 0 && (mode as number) <= 0o777;
 const HASH = /^[a-f0-9]{64}$/;
 
+/**
+ * Restoration verifies what it wrote by opening it, so a file must be owner-readable and a directory
+ * owner-readable and searchable. A more restrictive recorded mode stays detect-only.
+ */
+export function ownerAccessible(kind: string, mode: number | undefined): boolean {
+  if (mode === undefined) return true;
+  return kind === "directory" ? (mode & 0o500) === 0o500 : (mode & 0o400) === 0o400;
+}
+
 /** The source a recorded deletion supports, or undefined when it is detect-only. */
 export function deletedRestoreSource(entry: DeletedEntry): RestoreSource | undefined {
   if (entry.kind === "symlink") return entry.linkTarget ? { kind: "symlink", target: entry.linkTarget } : undefined;
-  if (entry.kind === "directory") return entry.mode === undefined ? undefined : { kind: "directory", mode: entry.mode };
-  return entry.beforeBlob === undefined ? undefined : { kind: "file", blob: entry.beforeBlob, ...(entry.mode === undefined ? {} : { mode: entry.mode }) };
+  if (entry.kind === "directory")
+    return entry.mode === undefined || !ownerAccessible("directory", entry.mode) ? undefined : { kind: "directory", mode: entry.mode };
+  return entry.beforeBlob === undefined || !ownerAccessible("file", entry.mode) ? undefined : { kind: "file", blob: entry.beforeBlob, ...(entry.mode === undefined ? {} : { mode: entry.mode }) };
 }
 
 /**
@@ -43,9 +53,10 @@ export function deletedRestoreSource(entry: DeletedEntry): RestoreSource | undef
 export function mutatedRestoreSource(entry: MutatedEntry): RestoreSource | undefined {
   if (entry.kind === "symlink") return entry.linkTarget ? { kind: "symlink", target: entry.linkTarget } : undefined;
   if (entry.kind === "directory") {
-    if (entry.mode === undefined) return undefined;
+    if (entry.mode === undefined || !ownerAccessible("directory", entry.mode)) return undefined;
     return entry.installedKind === "directory" ? { kind: "mode", mode: entry.mode } : { kind: "directory", mode: entry.mode };
   }
+  if (!ownerAccessible("file", entry.mode)) return undefined;
   if (entry.beforeBlob !== undefined)
     return { kind: "file", blob: entry.beforeBlob, ...(entry.mode === undefined ? {} : { mode: entry.mode }) };
   if (

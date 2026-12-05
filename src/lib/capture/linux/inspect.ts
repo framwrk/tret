@@ -200,7 +200,7 @@ export class MemoryBaseline implements Baseline {
     return scanPresence(path, this.entries, { completeDirectories: this.completed, absentRoots: this.absentRoots, unknownPaths: this.uncertain, excludedPaths: this.excluded });
   }
   subtreeComplete(path: string): boolean {
-    if (this.kind(path) !== "directory" || !this.completed.has(path)) return false;
+    if (this.kind(path) !== "directory" || !this.completed.has(path) || this.uncertain.has(path)) return false;
     const prefix = path === "/" ? "/" : `${path}/`;
     const inside = (candidate: string) => candidate.startsWith(prefix);
     for (const candidate of [...this.uncertain, ...this.excluded]) if (inside(candidate)) return false;
@@ -362,12 +362,20 @@ async function walk(
     if (entry.isDirectory()) {
       // Permission bits let an empty removed directory be recreated; they are metadata, not content.
       const info = await inspector.inspect(path, { hash: false });
-      if (info.kind === "directory") baseline.setNode(path, info);
-      else baseline.set(path, "directory");
+      // A directory replaced since readdir (for example by a link) is never descended or proven complete.
+      if (info.kind !== "directory") {
+        visited.add(path);
+        baseline.unknown(path, "directory changed during enumeration");
+        continue;
+      }
+      baseline.setNode(path, info);
       // Record excluded directories but never descend, so shared churn trees cost one entry and no
       // before-image reads. An explicit root nested below this directory can still be walked separately.
-      if (!isExcludedDirName(entry.name)) await walk(path, baseline, inspector, backup, visited, excluded, budget, depth + 1);
-      else visited.add(path);
+      if (!isExcludedDirName(entry.name)) {
+        await walk(path, baseline, inspector, backup, visited, excluded, budget, depth + 1);
+        if ((await inspector.inspect(path, { hash: false })).kind !== "directory")
+          baseline.unknown(path, "directory changed during enumeration");
+      } else visited.add(path);
     } else {
       visited.add(path);
       if (entry.isFile() && backup !== undefined) {

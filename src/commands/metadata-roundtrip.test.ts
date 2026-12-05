@@ -165,3 +165,45 @@ test("symlinks, empty directories, node-type replacements and directory modes ro
   expect(after).toEqual(before);
   expect(readFileSync(path("sentinel"), "utf8")).toBe("unrelated\n");
 });
+
+test("approval refuses an in-place mode restore the owner could not verify", async () => {
+  const home = mkdtempSync(join(tmpdir(), "tret-metadata-locked-"));
+  roots.push(home);
+  const scope = join(home, "scope");
+  const locked = join(scope, "locked");
+  mkdirSync(locked, { recursive: true });
+  chmodSync(locked, 0o755);
+  const backups = { enabled: true, sizeLimitBytes: 1024 };
+  const { baseline } = await captureBaseline([scope], { home, backups });
+  chmodSync(locked, 0o000);
+  try {
+    const reconstructed = await reconstruct({
+      baseline,
+      inspector: new RealFsInspector(),
+      roots: [scope],
+      fallbackAt: 1,
+      traced: parseStraceOutput(`9 1.000001 fchmodat(AT_FDCWD, "${locked}", 0000, 0) = 0`, { roots: [scope] }),
+    });
+    const storage = new FileStorage({ homeDir: home });
+    const record: RecordV3 = {
+      id: "locked", name: "locked", source: "install", url: "https://example.com/install.sh", installedAt: "2026-12-04",
+      executable: locked, scriptSha256: "a".repeat(64), privilege: "user", caseSensitive: true,
+      owned: [], mutated: [], deleted: [], captureSettings: { enabled: true, backups },
+      capture: { backend: "pending", completeness: "partial", segments: [{ kind: "install", startedAt: "2026-12-04" }] },
+    };
+    let id = "";
+    await storage.withOperation(async () => {
+      let operation = storage.operations.begin("install");
+      id = operation.id;
+      operation = storage.operations.checkpoint(operation, { stage: "running", checkpoint: record, pins: [] });
+      storage.operations.checkpoint(operation, { stage: "captured", capture: { backend: "linux-strace", completeness: "complete", events: reconstructed.events } });
+    });
+    await resumeOperation(storage, id);
+    expect((await storage.loadRecords())[0]!.mutated).toContainEqual({ path: locked, kind: "directory", mode: 0o755, installedKind: "directory" });
+    const approved = await cli(home, ["approve", "locked", locked, "--restore", "--yes"]);
+    expect(approved.code).not.toBe(0);
+    expect(lstatSync(locked).mode & 0o777).toBe(0o000);
+  } finally {
+    chmodSync(locked, 0o755);
+  }
+});

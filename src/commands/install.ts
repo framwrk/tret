@@ -1,7 +1,7 @@
 import type { AbsolutePath, CaptureCompleteness, CaptureInfo, CaptureSegment, CaptureSettings, Diff, RecordV3, Snapshot } from "../types";
 import type { BackupPolicy, NormalizedEffects } from "../lib/capture/normalize";
+import { BlobCorruptionError, DEFAULT_BACKUP_POLICY, FileStorage, collectUnreferencedBlobs } from "../lib/store";
 import type { CaptureBudget, CaptureResourceReport } from "../lib/capture/budget";
-import { DEFAULT_BACKUP_POLICY, FileStorage, collectUnreferencedBlobs } from "../lib/store";
 import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE, VERSION } from "../constants";
 import { applyUninstallPlan, describeOutcome, reduceRecordForRetry } from "../lib/removal";
 import { captureBackendFor, heuristicCaptureBackendFor } from "../lib/capture/current";
@@ -712,7 +712,12 @@ async function storeBeforeImages(
       delete entry.beforeBlob;
       continue;
     }
-    const stored = await storage.captureBeforeImage(bytes);
+    // Staging is discarded once the installer returns; a staged image not already published there
+    // cannot be published now, so its claim becomes detect-only instead of failing after execution.
+    const stored = await storage.captureBeforeImage(bytes).catch((error: unknown) => {
+      if (bytes instanceof Uint8Array || !(error instanceof BlobCorruptionError)) throw error;
+      return undefined;
+    });
     if (stored === undefined || stored.id !== id) delete entry.beforeBlob;
   }
 }

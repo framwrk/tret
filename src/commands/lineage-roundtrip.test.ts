@@ -127,6 +127,22 @@ describe("directory rename lineage", () => {
     expect(result.deleted).toEqual([]);
   });
 
+  test("a directory that stops being a directory during enumeration is never proven complete", async () => {
+    const { home, scope, path } = fixture();
+    mkdirSync(path("real"));
+    writeFileSync(path("real/x"), "not moved");
+    mkdirSync(path("a"));
+    const real = new RealFsInspector();
+    // The directory is reported as a link when lstat runs, as if it were swapped after readdir.
+    const inspector = Object.assign(Object.create(real) as RealFsInspector, {
+      inspect: async (candidate: string, options?: { hash?: boolean }) =>
+        candidate === path("a") ? { kind: "symlink" as const, target: path("real") } : real.inspect(candidate, options),
+    });
+    const { baseline } = await captureBaseline([scope], { home, inspector, backups: { enabled: false, sizeLimitBytes: 1024 } });
+    expect(baseline.subtreeComplete(path("a"))).toBe(false);
+    expect(baseline.state(path("a/x"))).toBe("unknown");
+  });
+
   test("an incompletely enumerated or exchanged subtree stays uncertain", async () => {
     const { home, scope, path } = fixture();
     mkdirSync(path("a/node_modules"), { recursive: true });
