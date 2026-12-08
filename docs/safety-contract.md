@@ -70,8 +70,10 @@ toward the scan limit. Its segment retains effective limits, usage, search roots
 and unreadable/content omissions; exhaustion refuses before a tracking write.
 Discovery never executes the found command. It lists the exact candidate
 inventory and exposes it as `candidates` in JSON. Run `approve` for each
-exact action you want to authorize. A tool-name match, matching hash or
-directory inventory grants no cleanup approval, including for later descendants.
+exact action you want to authorize; approving removal of an owned directory
+also approves the owned candidates recorded inside it. A tool-name match,
+matching hash or directory inventory grants no cleanup approval, and no
+approval covers unrecorded or later descendants.
 
 On heuristic backends, opt-in backups let Tret compare bounded content
 fingerprints at both ends of the window for eligible regular files. The closing
@@ -296,7 +298,10 @@ this is user authorization, not process attribution. Default cleanup preflights 
 recorded effects. `--approved-only` explicitly selects an approved subset and keeps
 other effects/scopes visible and tracked after the executable is gone. Protected
 roots, hard-link aliases, unsupported nodes, missing parents, missing/corrupt blobs
-and stale approvals remain blocked. Directory approval is non-recursive.
+and stale approvals remain blocked. Approving removal of an owned directory
+approves each owned path recorded inside it in one decision, each bound to its
+own current object; one blocked path inside refuses the whole approval. It never
+covers unrecorded or later descendants, and directory removal stays non-recursive.
 
 Inspect shows cleanup coverage gaps and per-effect authorization. New install
 and trace segments retain the program exit code separately from capture coverage,

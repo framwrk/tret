@@ -3,7 +3,7 @@ import type { BackupPolicy, NormalizedEffects } from "../lib/capture/normalize";
 import { BlobCorruptionError, DEFAULT_BACKUP_POLICY, FileStorage, collectUnreferencedBlobs } from "../lib/store";
 import type { CaptureBudget, CaptureResourceReport } from "../lib/capture/budget";
 import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE, VERSION } from "../constants";
-import { applyUninstallPlan, describeOutcome, reduceRecordForRetry } from "../lib/removal";
+import { applyUninstallPlan, formatOutcomes, reduceRecordForRetry } from "../lib/removal";
 import { captureBackendFor, heuristicCaptureBackendFor } from "../lib/capture/current";
 import { caseSensitiveForPaths, currentPlatform, installObservationRoots, processPrivilege } from "../lib/platform";
 import { confirm, extractUrl, fetchScript, log, readLine, validateUrl } from "../lib/utilities";
@@ -767,7 +767,8 @@ async function removePrevious(
   if (blockedShell.length) fail("install-shell-unverified", `shell edits have no supported edit provenance or before-image: ${blockedShell.join(", ")}; manual reconciliation is required; previous install is unchanged`, EXIT_BLOCKED);
 
   // Show the same labeled plan as uninstall before a forced reinstall removes anything (D11).
-  for (const line of formatUninstallPlan(plan, "apply")) {
+  const hint = `every path is still verified on its own; run tret uninstall ${existing.name} --dry-run --all to list them`;
+  for (const line of formatUninstallPlan(plan, "apply", { record: target, hint })) {
     log(`\t${line}`);
   }
 
@@ -796,14 +797,11 @@ async function removePrevious(
       .filter((action) => action.action === "conflict" || action.action === "skip" || action.action === "detected")
       .map((action) => action.path),
   );
-  for (const outcome of result.outcomes) {
-    if (
-      (outcome.outcome === "conflict" || outcome.outcome === "skipped" || outcome.outcome === "detected") &&
-      announced.has(outcome.path)
-    )
-      continue;
-    log(`\t${describeOutcome(outcome)}`);
-  }
+  const unannounced = result.outcomes.filter(
+    (outcome) =>
+      !((outcome.outcome === "conflict" || outcome.outcome === "skipped" || outcome.outcome === "detected") && announced.has(outcome.path)),
+  );
+  for (const line of formatOutcomes(unannounced, { record: target, hint: "each path was verified before removal" })) log(`\t${line}`);
 
   const incomplete = result.incomplete;
   if (incomplete) {

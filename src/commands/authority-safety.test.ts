@@ -404,3 +404,79 @@ test("inspect rechecks the required before-image rather than advertising a corru
   expect(JSON.parse(report.stdout).tool.mutated[0].restorable).toBe(false);
   expect(JSON.parse(report.stdout).tool.actions).toContainEqual({ path, action: "conflict", reason: "missing-blob" });
 });
+
+function treeFixture() {
+  const context = fixture();
+  const root = join(context.home, "toolroot");
+  const nested = join(root, "lib");
+  const files = [join(root, "one"), join(nested, "two"), join(nested, "three")];
+  mkdirSync(nested, { recursive: true });
+  for (const path of files) writeFileSync(path, path);
+  context.record.owned.push(
+    { path: root, kind: "directory" },
+    { path: nested, kind: "directory" },
+    ...files.map((path) => ({ path, kind: "file" as const, installedHash: hash(readFileSync(path)) })),
+  );
+  return { ...context, root, nested, files };
+}
+
+test("approving an owned directory approves every owned path inside it, and uninstall removes the tree", async () => {
+  const { home, file, root, nested, files, record, storage } = treeFixture();
+  await storage.saveRecord(record);
+  const approved = await run(home, ["approve", "fixture", root, "--remove", "--yes"]);
+  expect(approved.code).toBe(0);
+  expect(JSON.parse(approved.stdout)).toMatchObject({ ok: true, inside: 4 });
+  const evidence = (await storage.loadRecords())[0]!.evidence;
+  for (const path of [root, nested, ...files]) {
+    expect(evidence.find((entry) => entry.path === path)?.authority).toBe("user-approved");
+  }
+  expect(evidence.find((entry) => entry.path === file)?.authority).toBe("none");
+
+  expect((await run(home, ["uninstall", "fixture", "--approved-only", "--yes"])).code).toBe(0);
+  expect(existsSync(root)).toBe(false);
+  expect(existsSync(file)).toBe(true);
+});
+
+test("a directory approval still keeps unrecorded user files and the directory that holds them", async () => {
+  const { home, root, nested, files, record, storage } = treeFixture();
+  await storage.saveRecord(record);
+  expect((await run(home, ["approve", "fixture", root, "--remove", "--yes"])).code).toBe(0);
+  const user = join(nested, "user-notes");
+  writeFileSync(user, "mine");
+
+  const result = await run(home, ["uninstall", "fixture", "--approved-only", "--yes"]);
+  expect(result.code).toBe(5);
+  expect(JSON.parse(result.stdout).error.code).toBe("uninstall-preflight");
+  expect(readFileSync(user, "utf8")).toBe("mine");
+  for (const path of files) expect(existsSync(path)).toBe(true);
+});
+
+test("a directory approval refuses as a whole when any owned path inside cannot be approved", async () => {
+  const { home, root, files, record, storage } = treeFixture();
+  await storage.saveRecord(record);
+  rmSync(files[1]!);
+  symlinkSync("elsewhere", files[1]!);
+  const before = readFileSync(storage.recordsPath);
+
+  const result = await run(home, ["approve", "fixture", root, "--remove", "--yes"]);
+  expect(result.code).toBe(5);
+  const error = JSON.parse(result.stdout).error;
+  expect(error.code).toBe("approve-descendant");
+  expect(error.message).toContain(files[1]!);
+  expect(readFileSync(storage.recordsPath)).toEqual(before);
+});
+
+test("an absent owned path inside an approved directory is skipped, and revoking the directory withdraws every approval", async () => {
+  const { home, root, nested, files, record, storage } = treeFixture();
+  await storage.saveRecord(record);
+  rmSync(files[0]!);
+  const approved = await run(home, ["approve", "fixture", root, "--remove", "--yes"]);
+  expect(approved.code).toBe(0);
+  expect(JSON.parse(approved.stdout).inside).toBe(3);
+
+  expect((await run(home, ["approve", "fixture", root, "--revoke", "--yes"])).code).toBe(0);
+  const evidence = (await storage.loadRecords())[0]!.evidence;
+  for (const path of [root, nested, ...files]) {
+    expect(evidence.find((entry) => entry.path === path)?.authority).toBe("none");
+  }
+});

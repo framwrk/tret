@@ -97,7 +97,7 @@ switch (command) {
   case "unadd":
   case "remove":
   case "uninstall":
-    await uninstall(ownArgs[1], ownArgs.includes("--dry-run"), ownArgs.includes("--yes"), ownArgs.includes("--force"), ownArgs.includes("--approved-only"));
+    await uninstall(ownArgs[1], ownArgs.includes("--dry-run"), ownArgs.includes("--yes"), ownArgs.includes("--force"), ownArgs.includes("--approved-only"), ownArgs.includes("--all"));
     break;
 
   case "show":
@@ -203,7 +203,7 @@ function help(): void {
   info(`\tinspect <tool>    Show what Tret recorded for a tool without changing anything: capture confidence, owned paths, changed files, and what uninstall would do (--all lists every owned path)`);
   info(`\tfind <tool>       Record candidate paths for an installed command; cleanup requires separate approval`);
   info(`\ttrace <tool>      Run a tracked tool in a bounded observation window and append what it writes to the record (asks first; --yes when non-interactive)`);
-  info(`\tapprove <tool> <path> --remove|--restore|--revoke  Grant/withdraw one object approval (--yes when noninteractive)`);
+  info(`\tapprove <tool> <path> --remove|--restore|--revoke  Grant/withdraw one object approval; an owned directory covers the owned paths recorded inside it (--yes when noninteractive)`);
   info(`\trecover [id]     Inspect operations/originals; --resume, --discard, or --purge of a discarded receipt requires an explicit recovery decision`);
   info(`\tforget <tool>     Stop tracking a tool without touching its files (escape hatch for detect-only leftovers)`);
   info(`\tupdate [tool]     Update Tret to the latest release; with a tool name, re-run that tool's recorded installer`);
@@ -239,6 +239,7 @@ function help(): void {
   info(`\t--name <name> install: record the tool under this display name instead of the installed command's basename`);
   info(`\t--dry-run     uninstall: preview the same preflight without changing targets (blocked scope exits 5)`);
   info(`\t--approved-only uninstall: request only explicitly approved effects; retain and report other candidates`);
+  info(`\t--all         inspect, uninstall: list every path instead of collapsing fully owned directories`);
   info(`\t--yes         install: required when noninteractive; otherwise skip the installer confirmation`);
   info(`\t              uninstall, trace, update <tool>: skip the confirmation prompt`);
   info(`\t              install, uninstall, trace, and update <tool> require --yes in JSON mode`);

@@ -1,7 +1,7 @@
 import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
 import { FileStorage, collectUnreferencedBlobs } from "../lib/store";
 import { VerifiedUninstallPlanner, formatUninstallPlan } from "../lib/uninstall-planner";
-import { applyUninstallPlan, describeOutcome, reduceRecordForRetry } from "../lib/removal";
+import { applyUninstallPlan, formatOutcomes, reduceRecordForRetry } from "../lib/removal";
 import { confirm, log } from "../lib/utilities";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
@@ -18,13 +18,13 @@ import { runStoreOperation } from "../lib/command-operation";
  * keeps a reduced record so a retry only sees the paths that survived. Root-owned entries are never
  * escalated for: the plan reports that sudo is required (D8).
  */
-export async function uninstall(name: string | undefined, dryRun: boolean, yes: boolean, force = false, approvedOnly = false): Promise<void> {
+export async function uninstall(name: string | undefined, dryRun: boolean, yes: boolean, force = false, approvedOnly = false, all = false): Promise<void> {
   if (!name || name.startsWith("--")) {
     fail("uninstall-usage", "uninstall requires a tool name: tret uninstall <name> [--dry-run] [--yes] [--force]", EXIT_USAGE);
   }
 
   const storage = new FileStorage();
-  if (!dryRun && !storage.inOperation) return runStoreOperation(storage, () => uninstall(name, dryRun, yes, force, approvedOnly));
+  if (!dryRun && !storage.inOperation) return runStoreOperation(storage, () => uninstall(name, dryRun, yes, force, approvedOnly, all));
   let records: RecordV3[];
   try {
     records = await storage.loadRecords();
@@ -66,6 +66,8 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
   const coverageGaps = plan.coverageGaps ?? [];
   const coverageIncomplete = !approvedOnly && (coverageGaps.length > 0 || retained.length > 0);
   const report = { scope, retained, coverageGaps, ...(plan.manualChecks?.length ? { manualChecks: plan.manualChecks } : {}) };
+  // Human output folds routine actions inside fully owned directories unless --all asks for every path.
+  const collapse = all ? undefined : { record: target.record, hint: "every path is still verified on its own; add --all to list them" };
   if (approvedOnly && plan.actions.length === 0 && (fullPlan.actions.length > 0 || retained.length > 0)) fail("uninstall-unapproved", "no current candidate has a cleanup approval; use tret approve <tool> <path> --remove or --restore", EXIT_BLOCKED);
 
   if (dryRun) {
@@ -89,13 +91,13 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
       if (plan.incomplete) process.exit(EXIT_BLOCKED);
       return;
     }
-    printDryRun(name, plan);
+    printDryRun(name, plan, collapse);
     if (plan.incomplete) fail("uninstall-preflight", "cleanup is blocked; resolve the conflicts or explicitly select an approved scope", EXIT_BLOCKED);
     return;
   }
 
   if (plan.incomplete) {
-    printDryRun(name, plan);
+    printDryRun(name, plan, collapse);
     fail("uninstall-preflight", "cleanup is blocked; targets were preserved; approve exact actions or resolve the reported conflicts", EXIT_BLOCKED);
   }
   if (plan.requiresSudo && process.getuid?.() !== 0) fail("uninstall-privilege", "the requested scope requires root privileges; no targets were changed", EXIT_BLOCKED);
@@ -114,7 +116,7 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
   }
 
   log(`uninstall ${name}?`);
-  for (const line of formatUninstallPlan(plan, "apply")) {
+  for (const line of formatUninstallPlan(plan, "apply", collapse)) {
     log(`\t${line}`);
   }
 
@@ -159,14 +161,11 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
       .filter((action) => action.action === "conflict" || action.action === "skip" || action.action === "detected")
       .map((action) => action.path),
   );
-  for (const outcome of result.outcomes) {
-    if (
-      (outcome.outcome === "conflict" || outcome.outcome === "skipped" || outcome.outcome === "detected") &&
-      announced.has(outcome.path)
-    )
-      continue;
-    log(`\t${describeOutcome(outcome)}`, true);
-  }
+  const unannounced = result.outcomes.filter(
+    (outcome) =>
+      !((outcome.outcome === "conflict" || outcome.outcome === "skipped" || outcome.outcome === "detected") && announced.has(outcome.path)),
+  );
+  for (const line of formatOutcomes(unannounced, collapse && { ...collapse, hint: "each path was verified before removal" })) log(`\t${line}`, true);
 
   const incomplete = result.incomplete;
   if (incomplete) {
@@ -234,8 +233,12 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
 }
 
 /** Prints the same actions the real run will apply, with no side effects. */
-function printDryRun(name: string, plan: Awaited<ReturnType<VerifiedUninstallPlanner["plan"]>>): void {
-  const lines = formatUninstallPlan(plan, "dry-run");
+function printDryRun(
+  name: string,
+  plan: Awaited<ReturnType<VerifiedUninstallPlanner["plan"]>>,
+  collapse: Parameters<typeof formatUninstallPlan>[2],
+): void {
+  const lines = formatUninstallPlan(plan, "dry-run", collapse);
   for (const entry of plan.manualChecks ?? []) log(`\tmanually verify ${entry.path} (${entry.reason})`);
   for (const gap of plan.coverageGaps ?? []) log(`\tcapture gap: ${gap}`);
   if (lines.length === 0 && !plan.retained?.length) {

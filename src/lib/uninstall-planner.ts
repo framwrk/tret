@@ -1,5 +1,6 @@
 import type { AbsolutePath, DeletedEntry, EffectEvidence, MutatedEntry, OwnedEntry, OwnedKind, OwnershipConfidence, RecordV3 } from "../types";
 import { type CleanupApproval, type CleanupSnapshot, cleanupSnapshot, protectedCleanupPath, sameApprovedSnapshot } from "./cleanup-authority";
+import { type OwnedRecord, type PathLine, ROUTINE_CONFLICTS, collapsePathLines } from "./owned-tree";
 import { type RestoreFields, deletedRestoreSource, mutatedRestoreSource, restoreFields } from "./restore-source";
 import { lstatSync, readdirSync } from "node:fs";
 import { ownershipConfidence, ownershipMarker, ownershipNote } from "./ownership";
@@ -575,27 +576,43 @@ function snapshotState(verification: UninstallVerification): UninstallVerificati
  * per-action logic, so a dry run cannot enumerate anything the real run would not attempt. A
  * `remove`/`restore` on an `observed` record is labeled and prefaced with the caveat that explains
  * the label (D11); a plan with nothing destructive to do stays exactly as long as its action list.
+ * With `collapse`, routine actions inside fully owned directories fold into one line per directory;
+ * restores, detected changes and real conflicts stay listed.
  */
-export function formatUninstallPlan(plan: UninstallPlan, mode: "dry-run" | "apply"): string[] {
+export function formatUninstallPlan(
+  plan: UninstallPlan,
+  mode: "dry-run" | "apply",
+  collapse?: { record: OwnedRecord; hint: string },
+): string[] {
   const marker = ownershipMarker(plan.confidence);
-  const lines = plan.actions.map((action) => {
+  const items = plan.actions.map((action): PathLine => {
     switch (action.action) {
-      case "remove":
-        return `${mode === "dry-run" ? "would remove" : "remove"} ${action.path}${marker}`;
+      case "remove": {
+        const verb = mode === "dry-run" ? "would remove" : "remove";
+        return { path: action.path, line: `${verb} ${action.path}${marker}`, fold: verb };
+      }
       case "restore":
-        return `${mode === "dry-run" ? "would restore" : "restore"} ${action.path}${marker}`;
+        return { path: action.path, line: `${mode === "dry-run" ? "would restore" : "restore"} ${action.path}${marker}` };
       case "skip":
-        return `skip ${action.path} (${action.reason})`;
+        return { path: action.path, line: `skip ${action.path} (${action.reason})`, fold: `skipped (${action.reason})` };
       case "detected":
         // Detect-only: the install changed this path but captured no before-image, so there is no
         // restore to plan. Say so plainly in both dry-run and apply mode.
-        return action.kind === "deleted"
-          ? `detected ${action.path} was removed during install (not restored; no before-image was captured)`
-          : `detected ${action.path} changed during install (not restored; no before-image was captured)`;
+        return {
+          path: action.path,
+          line: action.kind === "deleted"
+            ? `detected ${action.path} was removed during install (not restored; no before-image was captured)`
+            : `detected ${action.path} changed during install (not restored; no before-image was captured)`,
+        };
       case "conflict":
-        return mode === "dry-run" ? `conflict ${action.path} (${action.reason})` : `keep ${action.path} (${action.reason})`;
+        return {
+          path: action.path,
+          line: mode === "dry-run" ? `conflict ${action.path} (${action.reason})` : `keep ${action.path} (${action.reason})`,
+          ...(ROUTINE_CONFLICTS.has(action.reason) ? { fold: action.reason } : {}),
+        };
     }
   });
+  const lines = collapse ? collapsePathLines(items, collapse.record, collapse.hint) : items.map((item) => item.line);
 
   const destructive = plan.actions.some((action) => action.action === "remove" || action.action === "restore");
   const note = destructive ? ownershipNote(plan.confidence) : undefined;

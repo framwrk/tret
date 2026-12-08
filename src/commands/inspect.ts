@@ -8,10 +8,10 @@
 
 import type { CaptureCompleteness, CaptureSegment, OwnedKind, OwnershipConfidence, Privilege, RecordV3 } from "../types";
 import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
+import { type PathLine, ROUTINE_CONFLICTS, collapseOwned, collapsePathLines, summarizeKinds } from "../lib/owned-tree";
 import { RecoveryLimitError, RecoveryRetentionError } from "../lib/recovery-retention";
 import type { UninstallPlanner, UninstallVerification } from "../lib/uninstall-planner";
 import { VerifiedUninstallPlanner, inspectPath } from "../lib/uninstall-planner";
-import { collapseOwned, summarizeKinds } from "../lib/owned-tree";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
 import { operationMatches, operationSummary } from "../lib/operation-log";
@@ -268,10 +268,18 @@ export function formatInspect(report: InspectReport, options: { all?: boolean } 
     for (const entry of report.deleted) lines.push(`\t${describeChanged(entry, "deleted")}`);
   }
 
+  const approvals: PathLine[] = [];
   for (const entry of report.evidence ?? []) {
     if (entry.tracedEvent) lines.push(`\tobserved ${entry.tracedEvent.observation} syscall for ${entry.path} (pid ${entry.tracedEvent.pid})`);
-    if (entry.authority === "user-approved") lines.push(`\tuser approved ${entry.approval.action} for ${entry.path}`);
+    if (entry.authority === "user-approved") {
+      const line = `user approved ${entry.approval.action} for ${entry.path}`;
+      approvals.push({ path: entry.path, line, ...(entry.approval.action === "remove" ? { fold: "approved" } : {}) });
+    }
   }
+  const approvalLines = options.all
+    ? approvals.map((item) => item.line)
+    : collapsePathLines(approvals, report, "add --all to list them");
+  for (const line of approvalLines) lines.push(`\t${line}`);
 
   lines.push("what uninstall would do");
   for (const entry of report.retained ?? []) lines.push(`\tretain ${entry.path} (${entry.reason})`);
@@ -286,7 +294,7 @@ export function formatInspect(report: InspectReport, options: { all?: boolean } 
     for (const reason of report.delegated.blocked) lines.push(`\tblocked: ${reason}`);
     lines.push("\tno cleanup actions will be applied");
   } else {
-    for (const line of formatPlanLines(report)) lines.push(`\t${line}`);
+    for (const line of formatPlanLines(report, options.all ?? false)) lines.push(`\t${line}`);
   }
   if (report.requiresSudo) lines.push("\tsome entries require an administrator to reconcile");
   for (const entry of report.manualChecks ?? []) lines.push(`\tmanually verify ${entry.path} (${entry.reason})`);
@@ -337,26 +345,38 @@ export async function inspect(selector: string | undefined, options: { all?: boo
   for (const receipt of receipts) log(`\treceipt ${receipt.id} (${receipt.stage})`);
 }
 
-/** The human plan lines for the report, reusing the uninstall formatter so both read identically. */
-function formatPlanLines(report: InspectReport): string[] {
+/**
+ * The human plan lines for the report, reusing the uninstall formatter so both read identically.
+ * Routine actions inside fully owned directories fold into one line per directory unless `all`.
+ */
+function formatPlanLines(report: InspectReport, all: boolean): string[] {
   const marker = report.capture.confidence === "observed" ? " (observed, not proven)" : "";
-  const lines = report.actions.map((action) => {
+  const items = report.actions.map((action): PathLine => {
+    const { path } = action;
     switch (action.action) {
       case "remove":
-        return `would remove ${action.path}${marker}`;
+        return { path, line: `would remove ${path}${marker}`, fold: "would remove" };
       case "restore":
-        return `would restore ${action.path}${marker}`;
+        return { path, line: `would restore ${path}${marker}` };
       case "skip":
-        return `skip ${action.path} (${action.reason})`;
+        return { path, line: `skip ${path} (${action.reason})`, fold: `skipped (${action.reason})` };
       case "detected":
-        return action.kind === "deleted"
-          ? `detected ${action.path} was removed during install (not restored; no before-image was captured)`
-          : `detected ${action.path} changed during install (not restored; no before-image was captured)`;
+        return {
+          path,
+          line: action.kind === "deleted"
+            ? `detected ${path} was removed during install (not restored; no before-image was captured)`
+            : `detected ${path} changed during install (not restored; no before-image was captured)`,
+        };
       case "conflict":
-        return `conflict ${action.path} (${action.reason})`;
+        return {
+          path,
+          line: `conflict ${path} (${action.reason})`,
+          ...(action.reason !== undefined && ROUTINE_CONFLICTS.has(action.reason) ? { fold: action.reason } : {}),
+        };
     }
   });
-  if (lines.some((line) => line.startsWith("would remove") || line.startsWith("would restore")) && marker !== "") {
+  const lines = all ? items.map((item) => item.line) : collapsePathLines(items, report, "uninstall still verifies each path; add --all to list them");
+  if (items.some((item) => item.line.startsWith("would remove") || item.line.startsWith("would restore")) && marker !== "") {
     return ["note: these paths are observed, not proven to belong to this tool", ...lines];
   }
   return lines;
@@ -401,7 +421,7 @@ function formatOwnedPaths(report: InspectReport): string[] {
 
   if (collapsed > 0) {
     lines.push(
-      `\t${collapsed} ${collapsed === 1 ? "path" : "paths"} collapsed under ${roots} ${roots === 1 ? "directory" : "directories"}; approvals and cleanup still apply per path; add --all to list them`,
+      `\t${collapsed} ${collapsed === 1 ? "path" : "paths"} collapsed under ${roots} ${roots === 1 ? "directory" : "directories"}; uninstall still verifies each path; add --all to list them`,
     );
   }
   return lines;
@@ -416,11 +436,10 @@ type OwnedFormatting = {
 /** Shared human-formatting state: routine conflicts, observed kinds and changed-kind subtrees. */
 function ownedFormatting(report: InspectReport): OwnedFormatting {
   // These reasons apply to nearly every path before approval; the plan section already lists them.
-  const routine = new Set(["unapproved", "not-empty", "scope-unverified"]);
   const key = (path: string): string => (report.caseSensitive ? path : path.toLowerCase());
   const conflicts = new Map<string, string>();
   for (const action of report.actions) {
-    if (action.action !== "conflict" || action.reason === undefined || routine.has(action.reason)) continue;
+    if (action.action !== "conflict" || action.reason === undefined || ROUTINE_CONFLICTS.has(action.reason)) continue;
     conflicts.set(key(action.path), action.reason);
   }
   const observed = observedOwnedKinds.get(report);

@@ -7,7 +7,7 @@ const aliases = new Map([
 
 const options: Record<string, readonly string[]> = {
   install: ["--yes", "--force", "--backup", "--no-capture", "--allow-weaker-capture"],
-  uninstall: ["--yes", "--force", "--dry-run", "--approved-only"],
+  uninstall: ["--yes", "--force", "--dry-run", "--approved-only", "--all"],
   approve: ["--yes", "--remove", "--restore", "--revoke"],
   recover: ["--yes", "--resume", "--discard", "--purge"],
   trace: ["--yes", "--allow-weaker-capture"],

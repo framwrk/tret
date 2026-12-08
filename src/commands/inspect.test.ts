@@ -616,7 +616,7 @@ describe("buildInspectReport", () => {
       `\t\t${changed} (directory, present, no fingerprint to compare); on disk: symlink`,
       `\t\t${nestedOne} (file, present, fingerprint matches)`,
       `\t\t${nestedTwo} (file, present, fingerprint matches)`,
-      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; add --all to list them",
+      "\t2 paths collapsed under 1 directory; uninstall still verifies each path; add --all to list them",
     ]);
 
     // The observed kind and nested attention stay out of the JSON shape.
@@ -767,7 +767,7 @@ describe("formatInspect", () => {
       "owned paths",
       "\t/h/.local/bin/pi (symlink, present, no fingerprint to compare)",
       "\t/h/.pi (directory, present; 5 owned paths inside: 3 files, 2 directories; 3 fingerprints match)",
-      "\t5 paths collapsed under 1 directory; approvals and cleanup still apply per path; add --all to list them",
+      "\t5 paths collapsed under 1 directory; uninstall still verifies each path; add --all to list them",
     ]);
   });
 
@@ -799,7 +799,7 @@ describe("formatInspect", () => {
       "\t\t/h/.pi/changed (file, present, fingerprint changed)",
       "\t\t/h/.pi/mystery (unknown, present, no fingerprint to compare)",
       "\t\t/h/.pi/shared (file, present, fingerprint matches); uninstall conflict: shared-owner",
-      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; add --all to list them",
+      "\t2 paths collapsed under 1 directory; uninstall still verifies each path; add --all to list them",
     ]);
   });
 
@@ -834,6 +834,67 @@ describe("formatInspect", () => {
     expect(allLines.slice(allLines.indexOf("what uninstall would do"))).toEqual(
       defaultLines.slice(defaultLines.indexOf("what uninstall would do")),
     );
+  });
+
+  test("folds routine plan actions under a fully owned directory and keeps real conflicts listed", () => {
+    const target = sampleReport({
+      owned: [
+        { path: "/h/.pi", kind: "directory", exists: true },
+        { path: "/h/.pi/one", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/two", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/three", kind: "file", exists: true, matchesInstalled: false },
+      ],
+      actions: [
+        { path: "/h/.pi/one", action: "remove", kind: "file" },
+        { path: "/h/.pi/two", action: "conflict", reason: "unapproved" },
+        { path: "/h/.pi/three", action: "conflict", reason: "modified" },
+        { path: "/h/.pi", action: "conflict", reason: "not-empty" },
+      ],
+      counts: { owned: 4, mutated: 0, deleted: 0, removable: 1, restorable: 0 },
+    });
+
+    const plan = (lines: string[]) => lines.slice(lines.indexOf("what uninstall would do"));
+    expect(plan(formatInspect(target))).toEqual([
+      "what uninstall would do",
+      "\tnote: these paths are observed, not proven to belong to this tool",
+      "\tconflict /h/.pi (not-empty); 2 more paths inside: 1 would remove, 1 unapproved",
+      "\t\tconflict /h/.pi/three (modified)",
+      "\t2 paths collapsed under 1 directory; uninstall still verifies each path; add --all to list them",
+    ]);
+    expect(plan(formatInspect(target, { all: true }))).toEqual([
+      "what uninstall would do",
+      "\tnote: these paths are observed, not proven to belong to this tool",
+      "\twould remove /h/.pi/one (observed, not proven)",
+      "\tconflict /h/.pi/two (unapproved)",
+      "\tconflict /h/.pi/three (modified)",
+      "\tconflict /h/.pi (not-empty)",
+    ]);
+  });
+
+  test("folds the approval lines a directory approval writes for the paths inside it", () => {
+    const paths = ["/h/.pi", "/h/.pi/one", "/h/.pi/two"];
+    const approval = (path: string) => ({
+      id: `evidence-${path}`,
+      path,
+      section: "owned" as const,
+      origin: "trace" as const,
+      attribution: "observed" as const,
+      beforeImage: "unavailable" as const,
+      authority: "user-approved" as const,
+      approval: { action: "remove" as const, approvedAt: "2026-12-01T00:00:00.000Z", current: {} as never },
+    });
+    const target = sampleReport({
+      owned: [
+        { path: "/h/.pi", kind: "directory", exists: true },
+        { path: "/h/.pi/one", kind: "file", exists: true, matchesInstalled: true },
+        { path: "/h/.pi/two", kind: "file", exists: true, matchesInstalled: true },
+      ],
+      evidence: paths.map(approval),
+    });
+
+    expect(formatInspect(target)).toContain("\tuser approved remove for /h/.pi; 2 more paths inside: 2 approved");
+    const all = formatInspect(target, { all: true });
+    for (const path of paths) expect(all).toContain(`\tuser approved remove for ${path}`);
   });
 
   test("keeps a root flat when every descendant needs attention", () => {
@@ -902,7 +963,7 @@ describe("formatInspect", () => {
       "owned paths",
       "\t/H/Pi (directory, present; 3 owned paths inside: 3 files; 3 fingerprints match)",
       "\t\t/H/Pi/Shared (file, present, fingerprint matches); uninstall conflict: shared-owner",
-      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; add --all to list them",
+      "\t2 paths collapsed under 1 directory; uninstall still verifies each path; add --all to list them",
     ]);
   });
 

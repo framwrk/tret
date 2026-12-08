@@ -36,8 +36,12 @@ Removal approval preserves known fingerprints: changed content/link targets stil
 require `--force` during cleanup in addition to a fresh object-bound approval.
 Path approval is explicit, limited to an enumerated action on one object,
 and bound to the effect, current identity, parent chain and content/link state.
-It is labeled user authorization, never process proof. Approving a directory
-does not approve descendants. Execution consent, `--force`, a tool name and a
+It is labeled user authorization, never process proof. Approving removal of an
+owned directory approves each owned path recorded inside it in the same decision.
+Each one is bound to its own current object and verified again before removal, a
+blocked or changed path inside refuses the whole approval, and revoking the
+directory withdraws them all. Unrecorded or later descendants are never covered, so
+a directory that still holds them is kept. Execution consent, `--force`, a tool name and a
 package marker cannot supply this decision. Shared/protected roots and unsupported
 nodes remain blocked. Changed evidence invalidates an earlier decision.
 

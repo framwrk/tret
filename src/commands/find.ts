@@ -123,7 +123,7 @@ export function formatCandidatePaths(owned: OwnedEntry[], record: RecordV3): str
 
   if (collapsed > 0) {
     lines.push(
-      `\t${collapsed} ${collapsed === 1 ? "path" : "paths"} collapsed under ${roots} ${roots === 1 ? "directory" : "directories"}; approvals and cleanup still apply per path; run tret inspect ${record.id} --all to list them`,
+      `\t${collapsed} ${collapsed === 1 ? "path" : "paths"} collapsed under ${roots} ${roots === 1 ? "directory" : "directories"}; uninstall still verifies each path; run tret inspect ${record.id} --all to list them`,
     );
   }
   return lines;

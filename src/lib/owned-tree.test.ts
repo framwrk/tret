@@ -1,4 +1,4 @@
-import { type OwnedPath, type OwnedRecord, collapseOwned, recordedKindNeedsAttention, summarizeKinds } from "./owned-tree";
+import { type OwnedPath, type OwnedRecord, collapseOwned, collapsePathLines, recordedKindNeedsAttention, summarizeKinds } from "./owned-tree";
 import { describe, expect, test } from "bun:test";
 import type { OwnedKind } from "../types";
 
@@ -176,5 +176,52 @@ describe("collapseOwned", () => {
     expect(groups).toHaveLength(1);
     expect(groups[0]!.kind).toBe("root");
     expect(elapsed).toBeLessThan(2_000);
+  });
+});
+
+describe("collapsePathLines", () => {
+  const tree = [
+    owned("/h/.local/bin/pi", "symlink"),
+    directory("/h/.pi"),
+    directory("/h/.pi/lib"),
+    owned("/h/.pi/lib/a"),
+    owned("/h/.pi/lib/b"),
+    owned("/h/.pi/config"),
+  ];
+
+  test("folds routine lines into the directory line and keeps the rest listed beneath it", () => {
+    const lines = collapsePathLines(
+      [
+        { path: "/h/.pi/lib/a", line: "would remove /h/.pi/lib/a", fold: "would remove" },
+        { path: "/h/.pi/lib/b", line: "conflict /h/.pi/lib/b (modified)" },
+        { path: "/h/.pi/lib", line: "conflict /h/.pi/lib (not-empty)", fold: "not-empty" },
+        { path: "/h/.pi/config", line: "conflict /h/.pi/config (unapproved)", fold: "unapproved" },
+        { path: "/h/.pi", line: "conflict /h/.pi (not-empty)", fold: "not-empty" },
+        { path: "/h/.local/bin/pi", line: "would remove /h/.local/bin/pi", fold: "would remove" },
+      ],
+      record(tree),
+      "add --all to list them",
+    );
+
+    expect(lines).toEqual([
+      "conflict /h/.pi (not-empty); 3 more paths inside: 1 would remove, 1 not-empty, 1 unapproved",
+      "\tconflict /h/.pi/lib/b (modified)",
+      "would remove /h/.local/bin/pi",
+      "3 paths collapsed under 1 directory; add --all to list them",
+    ]);
+  });
+
+  test("never folds under a directory that has no line of its own", () => {
+    const lines = collapsePathLines(
+      [
+        { path: "/h/.pi/lib/a", line: "removed /h/.pi/lib/a", fold: "removed" },
+        { path: "/h/.pi/lib/b", line: "removed /h/.pi/lib/b", fold: "removed" },
+        { path: "/h/.pi/lib", line: "failed /h/.pi/lib (busy)" },
+      ],
+      record(tree),
+      "hint",
+    );
+
+    expect(lines).toEqual(["removed /h/.pi/lib/a", "removed /h/.pi/lib/b", "failed /h/.pi/lib (busy)"]);
   });
 });

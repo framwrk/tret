@@ -81,7 +81,7 @@ describe("formatCandidatePaths", () => {
 
     expect(formatCandidatePaths(owned, candidateRecord(owned))).toEqual([
       "\t/h/.pi (directory; 2 candidate paths inside: 2 files)",
-      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+      "\t2 paths collapsed under 1 directory; uninstall still verifies each path; run tret inspect rec-1 --all to list them",
     ]);
   });
 
@@ -96,7 +96,7 @@ describe("formatCandidatePaths", () => {
     expect(formatCandidatePaths(owned, candidateRecord(owned))).toEqual([
       "\t/h/.pi (directory; 3 candidate paths inside: 2 files, 1 unknown)",
       "\t\t/h/.pi/special (unknown)",
-      "\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+      "\t2 paths collapsed under 1 directory; uninstall still verifies each path; run tret inspect rec-1 --all to list them",
     ]);
   });
 
@@ -165,9 +165,18 @@ describe("find", () => {
     writeFileSync(edited, "user edit\n");
     const dryRun = await runCliOutput(["uninstall", name, "--dry-run"], home);
     expect(dryRun.code).toBe(5);
-    expect(dryRun.output).toContain(`would remove ${state}`);
-    expect(dryRun.output).toContain(`conflict ${edited} (modified)`);
-    expect(dryRun.output).toContain(`conflict ${folder} (not-empty)`);
+    // The verified removals fold into the folder line; the edited file stays listed beneath it.
+    expect(dryRun.output).not.toContain(`would remove ${state}`);
+    expect(dryRun.output).toContain(`conflict ${folder} (not-empty); 3 more paths inside: 3 would remove`);
+    expect(dryRun.output).toContain(`\t\tconflict ${edited} (modified)`);
+    expect(dryRun.output).toContain("3 paths collapsed under 1 directory");
+
+    const flat = await runCliOutput(["uninstall", name, "--dry-run", "--all"], home);
+    expect(flat.code).toBe(5);
+    expect(flat.output).toContain(`would remove ${state}`);
+    expect(flat.output).toContain(`conflict ${edited} (modified)`);
+    expect(flat.output).toContain(`conflict ${folder} (not-empty)`);
+    expect(flat.output).not.toContain("collapsed under");
   });
 });
 

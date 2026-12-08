@@ -1,5 +1,6 @@
 import type { AbsolutePath, RecordV3 } from "../types";
 import { type NativeActionReceipt, applyNativeAction } from "./native-action";
+import { type OwnedRecord, collapsePathLines } from "./owned-tree";
 import { PRIVATE_FILE_MODE, writeFileAtomicPreservingParents } from "./atomic";
 import type { UninstallAction, UninstallDetectedKind, UninstallPlan, UninstallVerification } from "./uninstall-planner";
 import { dirname, join } from "node:path";
@@ -317,6 +318,16 @@ export function reduceRecordForRetry(record: RecordV3, result: ApplyUninstallRes
 }
 
 /** One-line description of what happened to a planned path; shared by install and uninstall. */
+/** Outcome lines; with `collapse`, removals inside fully owned directories fold into one line each. */
+export function formatOutcomes(outcomes: readonly ApplianceOutcome[], collapse?: { record: OwnedRecord; hint: string }): string[] {
+  const items = outcomes.map((outcome) => ({
+    path: outcome.path,
+    line: describeOutcome(outcome),
+    ...(outcome.outcome === "removed" ? { fold: "removed" } : {}),
+  }));
+  return collapse ? collapsePathLines(items, collapse.record, collapse.hint) : items.map((item) => item.line);
+}
+
 export function describeOutcome(outcome: ApplianceOutcome): string {
   switch (outcome.outcome) {
     case "removed":

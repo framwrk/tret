@@ -206,3 +206,50 @@ function* parentKeys(pathKey: string): Generator<string> {
 function depth(pathKey: string): number {
   return pathKey.split("/").filter(Boolean).length;
 }
+
+/** One human line about one path. `fold` names the line in a collapsed directory's count; without it the line stays listed. */
+export type PathLine = { path: string; line: string; fold?: string };
+
+/** Plan conflicts that apply to nearly every path before approval; they fold instead of being listed. */
+export const ROUTINE_CONFLICTS: ReadonlySet<string> = new Set(["unapproved", "not-empty", "scope-unverified"]);
+
+/**
+ * Folds routine lines under fully owned directories using the same rule as owned-path lists. The
+ * directory's own line carries the counts; lines without `fold` stay listed beneath it. A footer
+ * ending in `hint` is added when anything folded. Every line is returned without base indentation.
+ */
+export function collapsePathLines(items: readonly PathLine[], record: OwnedRecord, hint: string): string[] {
+  type Item = OwnedPath & { item?: PathLine };
+  const key = (path: string): string => (record.caseSensitive ? path : path.toLowerCase());
+  const itemsByKey = new Map(items.map((item) => [key(item.path), item]));
+  const owned: Item[] = record.owned.map((entry) => ({ path: entry.path, kind: entry.kind, item: itemsByKey.get(key(entry.path)) }));
+  const ownedByKey = new Map(owned.map((entry) => [key(entry.path), entry]));
+  const displayed: Item[] = items.map((item) => {
+    const entry = ownedByKey.get(key(item.path));
+    return entry?.item === item ? entry : { path: item.path, kind: "unknown", item };
+  });
+
+  // A path with no line of its own (or one that needs attention) can never be the collapsed root.
+  const groups = collapseOwned(displayed, { ...record, owned }, (entry) => ({ attention: entry.item?.fold === undefined }));
+  const lines: string[] = [];
+  let collapsed = 0;
+  let roots = 0;
+  for (const group of groups) {
+    if (group.kind === "single") {
+      lines.push(group.entry.item!.line);
+      continue;
+    }
+    roots++;
+    collapsed += group.members.length;
+    const counts = new Map<string, number>();
+    for (const member of group.members) counts.set(member.item!.fold!, (counts.get(member.item!.fold!) ?? 0) + 1);
+    const summary = [...counts].map(([label, count]) => `${count} ${label}`).join(", ");
+    const inside = `${group.members.length} more ${group.members.length === 1 ? "path" : "paths"} inside: ${summary}`;
+    lines.push(`${group.rootEntry?.item?.line ?? group.root.path}; ${inside}`);
+    for (const member of group.attention) lines.push(`\t${member.entry.item!.line}`);
+  }
+  if (collapsed > 0) {
+    lines.push(`${collapsed} ${collapsed === 1 ? "path" : "paths"} collapsed under ${roots} ${roots === 1 ? "directory" : "directories"}; ${hint}`);
+  }
+  return lines;
+}

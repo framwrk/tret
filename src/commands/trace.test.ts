@@ -279,7 +279,7 @@ describe("formatAddedOwned", () => {
 
     expect(lines).toEqual([
       "\t\t/h/.pi (directory; 2 owned paths inside: 2 files)",
-      "\t\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+      "\t\t2 paths collapsed under 1 directory; uninstall still verifies each path; run tret inspect rec-1 --all to list them",
     ]);
   });
 
@@ -293,7 +293,7 @@ describe("formatAddedOwned", () => {
 
     expect(lines).toEqual([
       "\t\t/h/.pi (directory, already tracked; 2 new owned paths inside: 2 files)",
-      "\t\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+      "\t\t2 paths collapsed under 1 directory; uninstall still verifies each path; run tret inspect rec-1 --all to list them",
     ]);
   });
 
@@ -308,7 +308,7 @@ describe("formatAddedOwned", () => {
     expect(formatAddedOwned(added, record({ owned: added }))).toEqual([
       "\t\t/h/.pi (directory; 3 owned paths inside: 2 files, 1 unknown)",
       "\t\t\t/h/.pi/special (unknown)",
-      "\t\t2 paths collapsed under 1 directory; approvals and cleanup still apply per path; run tret inspect rec-1 --all to list them",
+      "\t\t2 paths collapsed under 1 directory; uninstall still verifies each path; run tret inspect rec-1 --all to list them",
     ]);
   });
 

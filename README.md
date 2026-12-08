@@ -61,7 +61,7 @@ curl -fsSL https://tret.framwrk.com/scripts/install.sh | bash
 | `--allow-weaker-capture` | `install`, `trace`, `update <tool>` | Separately accept heuristic or no-window observations for this invocation |
 | `--force`                  | `install`, `uninstall`                    | Allow known fingerprint mismatches; shared claims still block cleanup |
 | `--dry-run`                | `uninstall`                               | Preview without changing anything                                         |
-| `--all`                    | `inspect`                                 | List every owned path instead of collapsing fully owned directories       |
+| `--all`                    | `inspect`, `uninstall`                    | List every path instead of collapsing fully owned directories             |
 | `--backup`                 | `install`                                 | Store before-images for restore                                           |
 | `--backup-size <bytes>`    | `install`                                 | Per-file before-image limit; requires `--backup`; default 1 MiB           |
 | `--observe <path>`         | `install`                                 | Add an absolute observation root; repeatable                              |
@@ -109,14 +109,16 @@ tret uninstall opencode --approved-only --yes
 tret recover
 ```
 
-Human `inspect`, `trace` and `find` output collapses fully owned directories into one
-summary line; approvals and cleanup still apply to each path, and `tret inspect <tool> --all`
-or `tret inspect <tool> --json` lists every path. A collapsed directory grants no authority
-over its descendants.
+Human `inspect`, `trace`, `find` and `uninstall` output collapses fully owned directories into
+one summary line, including the uninstall plan, its confirmation prompt and the removal results.
+Restores, detected changes and real conflicts stay listed under the directory. Uninstall still
+verifies each path; `--all` on `inspect` or `uninstall`, or `--json`, lists every path.
 
 - `approve <tool> <path> --remove|--restore` binds one action to the current object,
   its parents and content/link state. It is user authorization, not process proof.
-  JSON/noninteractive approval requires `--yes`. Directories grant no authority over descendants.
+  JSON/noninteractive approval requires `--yes`. Approving removal of an owned directory also
+  approves every owned path recorded inside it; each is still verified before removal, and
+  unrecorded files keep the directory in place. Revoking the directory withdraws them all.
   `approve <tool> <path> --revoke --yes` withdraws a decision without reading or changing
   the target, so later user work can stay outside an approved cleanup scope.
 - Default uninstall requests **all recorded effects**. Missing approvals, unavailable
