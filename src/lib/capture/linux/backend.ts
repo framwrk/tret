@@ -189,9 +189,9 @@ function payloadTrace(traced: TracerResult, rootPid: number): TracerResult {
   const excluded = privateStateFilter();
   let childState = false;
   const records = traced.records.filter(record => {
-    // Boundary renames need endpoint-by-endpoint reconstruction. Pure bookkeeping still drops
+    // Boundary renames and links need endpoint-by-endpoint reconstruction. Pure bookkeeping still drops
     // before inspection; defer spellings with traversal components to kernel-aware resolution.
-    if (record.op === "rename") {
+    if (record.op === "rename" || record.op === "link") {
       const privateOnly = [record.from, record.to].every(path => excluded(path) && !path.split("/").includes(".."));
       if (privateOnly && record.pid !== rootPid) childState = true;
       return !privateOnly;

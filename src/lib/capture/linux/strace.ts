@@ -242,8 +242,9 @@ class StraceParser {
   }
 
   private emit(record: TracerRecord): void {
-    const paths = record.op === "rename" ? [record.from, record.to] : "path" in record && record.path ? [record.path] : [];
-    if (record.op !== "rename" && paths.some(path => this.options.excludedRoots?.some(root => path === root || path.startsWith(root + "/")))) return;
+    // Two-endpoint records are filtered per endpoint during reconstruction.
+    const paths = "path" in record && record.path ? [record.path] : [];
+    if (paths.some(path => this.options.excludedRoots?.some(root => path === root || path.startsWith(root + "/")))) return;
     this.options.budget?.consume("metadataBytes", Buffer.byteLength(JSON.stringify(record)) + 128);
     this.records.push(record);
   }
@@ -270,6 +271,11 @@ class StraceParser {
         if (syscall === "chroot" || syscall === "pivot_root") this.processState(pid).cwd.unknownNamespace = true;
         this.markUnsupported(syscall, undefined);
         this.emit({ op: "unsupported", at, pid, syscall, reason: unsupportedReason(syscall) });
+        // The shared inode stays a coverage gap, but the new name itself is evidence of a creation.
+        if (syscall === "link")
+          this.emitLink(at, pid, this.resolvePath(args[0], pid, true), this.resolvePath(args[1], pid, true));
+        else if (syscall === "linkat" && args[4]?.trim() === "0")
+          this.emitLink(at, pid, this.resolvePathAt(args[0], args[1], pid, true), this.resolvePathAt(args[2], args[3], pid, true));
       }
       return;
     }
@@ -472,6 +478,11 @@ class StraceParser {
       flag === "RENAME_NOREPLACE" || numeric === 1 || numeric === 0 ? undefined : "uncertain";
     this.emit({ op: "rename", at, pid, from, to, ...(semantics ? { semantics } : {}),
       ...(flag === "RENAME_NOREPLACE" || numeric === 1 ? { noReplace: true } : {}) });
+  }
+
+  private emitLink(at: number, pid: number | undefined, from: AbsolutePath | undefined, to: AbsolutePath | undefined): void {
+    if (from === undefined || to === undefined || !normalizeRoot(to, this.options)) return;
+    this.emit({ op: "link", at, pid, from, to });
   }
 
   private emitUnlink(at: number, pid: number | undefined, path: AbsolutePath | undefined): void {

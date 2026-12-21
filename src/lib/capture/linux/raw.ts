@@ -25,6 +25,8 @@ export type TracerRecord =
   | { op: "write"; at: number; pid?: number; path: AbsolutePath }
   /** Namespace change with the syscall's semantics retained, including both boundary spellings. */
   | { op: "rename"; at: number; pid?: number; from: AbsolutePath; to: AbsolutePath; semantics?: "exchange" | "uncertain"; noReplace?: boolean }
+  /** A hard link: success proves `to` was absent, because linking never replaces an existing name. */
+  | { op: "link"; at: number; pid?: number; from: AbsolutePath; to: AbsolutePath }
   /** An unlink/remove of a non-directory node. */
   | { op: "unlink"; at: number; pid?: number; path: AbsolutePath }
   /** A mode change (chmod/fchmod/fchmodat). */

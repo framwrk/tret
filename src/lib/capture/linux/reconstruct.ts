@@ -192,6 +192,21 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
       continue;
     }
 
+    if (record.op === "link") {
+      const fromCheck = await checkPaths([record.from], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      const toCheck = await checkPaths([record.to], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      if (fromCheck.kind !== "ok" || toCheck.kind !== "ok") continue;
+      const to = toCheck.paths[0]!;
+      // Only a link to an object created in this window becomes a creation. A link to an older
+      // object shares its content with a name the install did not create, so it stays a coverage loss.
+      if (live.get(fromCheck.paths[0]!) !== "created" || live.get(to) === "existing" || baseline.state?.(to) !== "absent") continue;
+      lastRemovals.delete(to);
+      vacated.delete(to);
+      live.set(to, "created");
+      push({ type: "create", path: to, after: (await sampledNode(inspector, to)) ?? { kind: "unknown" }, pid: record.pid, at: record.at });
+      continue;
+    }
+
     const check = await checkPaths([record.path], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
     if (check.kind === "out-of-scope") continue;
     if (check.kind === "escaped") {

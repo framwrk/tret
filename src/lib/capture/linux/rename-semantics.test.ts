@@ -387,3 +387,54 @@ test("a repeated directory move retains the final known descendant as an observa
   expect(e.mutated).toContainEqual({ path: "/h/c/child", installedHash: A });
   expect(e.deleted).toContainEqual({ path: "/h/a/child" });
 });
+
+/** Claude Code's first config write: temp file, hard link into place, then a newer version renamed over it. */
+const linkThenReplace = (flags = "0") => [
+  '9 1.0 openat(AT_FDCWD, "/h/.tmp1", O_WRONLY|O_CREAT|O_EXCL, 0600) = 3',
+  `9 2.0 linkat(AT_FDCWD, "/h/.tmp1", AT_FDCWD, "/h/conf", ${flags}) = 0`,
+  '9 3.0 unlinkat(AT_FDCWD, "/h/.tmp1", 0) = 0',
+  '9 4.0 openat(AT_FDCWD, "/h/.tmp2", O_WRONLY|O_CREAT|O_EXCL, 0600) = 3',
+  '9 5.0 renameat(AT_FDCWD, "/h/.tmp2", AT_FDCWD, "/h/conf") = 0',
+];
+const parse = (lines: string[]) => parseStraceOutput(lines.join("\n"), { roots: ["/h"] });
+function enumerated(entries: [string, "file"][] = []) {
+  const baseline = new MemoryBaseline([["/h", "directory"], ...entries]);
+  baseline.complete("/h");
+  return baseline;
+}
+const conf = () => new FakeFsInspector([["/h/conf", file(A)]]);
+
+test("a new file linked into place and later replaced by rename is owned, and the link stays a loss", async () => {
+  const traced = parse(linkThenReplace());
+  const { effects: e } = await effects(traced, enumerated(), conf());
+  expect(e.owned).toEqual([{ path: "/h/conf", kind: "file", installedHash: A }]);
+  expect(e.mutated).toEqual([]);
+  expect(e.deleted).toEqual([]);
+  expect(traced.unsupported).toEqual(["linkat"]);
+});
+
+test("link(2) of a new file is a creation; a failed link is not", async () => {
+  const lines = [linkThenReplace()[0]!, '9 2.0 link("/h/.tmp1", "/h/conf") = 0'];
+  expect((await effects(parse(lines), enumerated(), conf())).effects.owned.map((o) => o.path)).toContain("/h/conf");
+  const failed = parse([lines[0]!, '9 2.0 link("/h/.tmp1", "/h/conf") = -1 EEXIST (File exists)']);
+  expect(failed.records.some((record) => record.op === "link")).toBe(false);
+});
+
+test("a hard link grants no ownership without known absence or plain flags", async () => {
+  for (const [flags, baseline] of [
+    ["0", new MemoryBaseline()],
+    ["0", enumerated([["/h/conf", "file"]])],
+    ["AT_SYMLINK_FOLLOW", enumerated()],
+  ] as const) {
+    const { effects: e } = await effects(parse(linkThenReplace(flags)), baseline, conf());
+    expect(e.owned).toEqual([]);
+    expect(e.mutated.map((entry) => entry.path)).toEqual(["/h/conf"]);
+  }
+});
+
+test("a hard link to a file that predates the install is not owned", async () => {
+  const traced = parse(['9 1.0 linkat(AT_FDCWD, "/h/old", AT_FDCWD, "/h/conf", 0) = 0']);
+  const { effects: e } = await effects(traced, enumerated([["/h/old", "file"]]), conf());
+  expect(e.owned).toEqual([]);
+  expect(traced.unsupported).toEqual(["linkat"]);
+});
