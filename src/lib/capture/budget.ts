@@ -6,7 +6,7 @@ export const DEFAULT_CAPTURE_LIMITS = Object.freeze({
   maxHashBytes: 4 * 1024 * 1024 * 1024,
   maxEvents: 50_000,
   maxAuditBytes: 16 * 1024 * 1024,
-  maxAuditLines: 50_000,
+  maxAuditLines: 500_000,
   maxWorkMs: 30_000,
   maxBlobBytes: 64 * 1024 * 1024,
   maxStoreBytes: 1024 * 1024 * 1024,
