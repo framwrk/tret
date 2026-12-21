@@ -57,6 +57,13 @@ or select a fanotify helper from the executable directory, HOME or `TRET_FANOTIF
 The labeled heuristic fallback requires the separate consent above. Capture
 coverage remains limited to observed filesystem effects.
 
+Before the baseline, Tret asks the installed strace whether it recognizes newer
+syscall names, because strace rejects the whole trace set over one unknown name.
+Strace before 6.5 (Debian 12, Ubuntu 22.04) does not know `fchmodat2`; Tret omits
+it, records the omission as a capture loss, and the segment reports partial
+coverage. Mode changes made through `fchmodat2` are then not observed. If strace
+exits before attaching, the refusal includes strace's own first error line.
+
 Fanotify is available only to development code that explicitly injects
 `attachFanotify` into `LinuxCaptureBackend` with a chosen helper path. Its journal
 always reports partial coverage. Its event fidelity is unverified, and the partial

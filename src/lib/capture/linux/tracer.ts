@@ -64,6 +64,8 @@ export type LinuxTracerFactory = (options: TracerAttachOptions) => Promise<Linux
  * Only genuine syscall names belong here: `strace` rejects the whole `-e trace=` set when any name
  * is unknown (a libc wrapper such as `mkfifo` is not one — FIFO creation arrives as `mknodat`).
  * `linux.smoke.test.ts` exercises this list against a real strace so an invalid name cannot ship.
+ * Names in {@link OPTIONAL_STRACE_SYSCALLS} are newer than some supported strace releases; the
+ * default tracer probes them and omits any the installed strace does not recognize.
  */
 export const STRACE_TRACE_SET = [
   "chdir", "fchdir", "fork", "vfork", "clone", "clone3", "execve", "execveat", "fcntl",
@@ -137,6 +139,38 @@ export const STRACE_TRACE_SET = [
   "linkat",
 ].join(",");
 
+/**
+ * Trace-set names an older strace rejects (which aborts the whole `-e trace=` set): `fchmodat2`
+ * arrived in strace 6.5 (Linux 6.6), while Debian 12 ships strace 6.1 and Ubuntu 22.04 ships 5.16.
+ */
+export const OPTIONAL_STRACE_SYSCALLS = ["fchmodat2"] as const;
+
+/** The trace set without names the installed strace does not recognize. */
+export function straceTraceSet(omitted: readonly string[] = []): string {
+  if (omitted.length === 0) return STRACE_TRACE_SET;
+  return STRACE_TRACE_SET.split(",").filter((name) => !omitted.includes(name)).join(",");
+}
+
+/**
+ * Returns the {@link OPTIONAL_STRACE_SYSCALLS} the strace at `stracePath` rejects as unknown.
+ * `-V` exits after option parsing, so this validates the name without tracing anything. Only an
+ * explicit "invalid system call" rejection omits a name; any other failure is left for the real
+ * attach to report.
+ */
+export function unrecognizedStraceSyscalls(stracePath: string): string[] {
+  const unrecognized: string[] = [];
+  for (const name of OPTIONAL_STRACE_SYSCALLS) {
+    let probe;
+    try {
+      probe = Bun.spawnSync([stracePath, "-e", `trace=${name}`, "-V"], { stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 5000 });
+    } catch {
+      continue;
+    }
+    if (probe.exitCode !== 0 && probe.stderr.toString().includes(`invalid system call '${name}'`)) unrecognized.push(name);
+  }
+  return unrecognized;
+}
+
 export type StraceTracerOptions = {
   command?: CaptureCommand;
   /** Path to the `strace` binary; overridable so tests can use a fake tracer script. */
@@ -147,6 +181,8 @@ export type StraceTracerOptions = {
   cwd?: AbsolutePath;
   /** Extra environment for the spawned tracer; injected so tests can run a hermetic fake tracer. */
   env?: Record<string, string>;
+  /** Trace-set names the installed strace does not recognize; omitted from the set and reported as losses. */
+  omittedSyscalls?: readonly string[];
 };
 
 /**
@@ -182,6 +218,8 @@ export class StraceTracer implements LinuxTracer {
     this.attach = attach;
     this.options = options;
     this.budget = attach.budget ?? new CaptureBudget();
+    for (const name of options.omittedSyscalls ?? [])
+      this.lossReasons.push(`installed strace does not recognize ${name}; changes made through it are not observed`);
   }
 
   async attachProcess(): Promise<void> {
@@ -190,7 +228,7 @@ export class StraceTracer implements LinuxTracer {
     writeFileExclusive(this.outputFile, new Uint8Array(), 0o600);
     const args = [
       "-f", "-ttt", "-y", "-q", "-s", "0",
-      "-e", `trace=${STRACE_TRACE_SET}`,
+      "-e", `trace=${straceTraceSet(this.options.omittedSyscalls)}`,
       "-e", "raw=execve,execveat",
       "-o", this.outputFile,
     ];
@@ -222,7 +260,10 @@ export class StraceTracer implements LinuxTracer {
     });
     if (this.launch) {
       this.launcherPid = await this.launch.waitForReady(5000);
-      if (!await this.isAttached() || child.pid === undefined) throw new Error("strace child attachment was not confirmed");
+      if (!await this.isAttached() || child.pid === undefined) {
+        const reason = this.stderr.split("\n").map((line) => line.trim()).find((line) => line.length > 0)?.slice(0, 512);
+        throw new Error(`strace child attachment was not confirmed${reason ? `: ${reason}` : ""}`);
+      }
       capTracerAudit(child.pid, this.budget.limits.maxAuditBytes);
       const size = (await stat(this.outputFile)).size;
       if (size >= this.budget.limits.maxAuditBytes) this.budget.consume("auditBytes", size + 1);

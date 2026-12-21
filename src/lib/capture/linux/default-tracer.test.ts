@@ -32,6 +32,7 @@ const calls = [];
 const tracer = { name: "linux-strace", losses: () => [], isAttached: async () => true, status: async () => ({ active: true }), stop: async () => {} };
 mock.module(${JSON.stringify(join(import.meta.dir, "tracer.ts"))}, () => ({
   attachStrace: async () => { calls.push("strace"); return tracer; },
+  unrecognizedStraceSyscalls: () => [],
   attachFanotify: async () => { calls.push("fanotify"); return { ...tracer, name: "linux-fanotify" }; },
 }));
 process.getuid = () => 0;
