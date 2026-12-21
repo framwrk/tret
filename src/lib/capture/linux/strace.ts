@@ -448,8 +448,16 @@ class StraceParser {
     this.emitWrite(at, pid, path);
   }
 
+  /**
+   * A run of content changes to one path by one process, with no other record in between, is one
+   * write: reconstruction samples the file once per record at close, so repeated records would only
+   * repeat the same event. Coalescing keeps a streamed download (thousands of chunked writes) from
+   * exhausting the capture budget while the first write keeps its time and attribution.
+   */
   private emitWrite(at: number, pid: number | undefined, path: AbsolutePath | undefined): void {
     if (path === undefined) return;
+    const last = this.records.at(-1);
+    if (last?.op === "write" && last.path === path && last.pid === pid) return;
     this.emit({ op: "write", at, pid, path });
   }
 

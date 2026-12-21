@@ -105,7 +105,13 @@ These are capture and blob limits. [Recovery retention](recovery-retention.md)
 separately bounds operation/original evidence and exposes explicit discard/purge.
 Strace samples changed live prefixes at one-second intervals, at most 32 times.
 Prefix parsing charges each audit byte/line once; metadata reconstruction also
-uses the shared node/event/metadata counters. Prefixes avoid content hashes;
+uses the shared node/event/metadata counters. Consecutive content changes
+(`write` family, `truncate`, `ftruncate`) to one path by one process, with no other
+record in between, become a single write record that keeps the first change's time.
+Reconstruction samples the file once per record, so the extra records would only
+repeat an event; a streamed download no longer charges an event and an inspection
+per chunk. Each raw strace line is still charged to the audit byte/line counters.
+Prefixes avoid content hashes;
 final reconstruction still runs on the closed trace. Snapshot backends retain
 only their baseline until close. Existing receipts pin
 their referenced blobs. No limit makes same-user private state tamper-proof or
