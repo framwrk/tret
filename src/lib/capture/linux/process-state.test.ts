@@ -86,13 +86,19 @@ test("dup clears CLOEXEC, dup3/fcntl can set it, and failed exec preserves descr
     [9, 'execve("/missing", [], 0x0) = -1 ENOENT (missing)'],
     [9, 'write(5, "before", 6) = 6'],
     [9, 'execveat(AT_FDCWD, "/bin/tool", [], 0x0, 0) = 0'],
+    // A record on another path between writes keeps adjacent same-path writes from coalescing.
     [9, 'write(3, "x", 1) = 1'],
+    [9, 'mkdir("/h/after-3", 0755) = 0'],
     [9, 'write(4, "x", 1) = 1'],
+    [9, 'mkdir("/h/after-4", 0755) = 0'],
     [9, 'write(5, "x", 1) = 1'],
+    [9, 'mkdir("/h/after-5", 0755) = 0'],
     [9, 'write(6, "after", 5) = 5'],
+    [9, 'mkdir("/h/after-6", 0755) = 0'],
     [9, 'write(7, "dup-survives", 12) = 12'],
   ]);
-  expect(result.records.filter((r) => r.op === "write")).toHaveLength(3);
+  // Strace timestamps are seconds; records carry milliseconds, so the line number is round(at / 1000).
+  expect(result.records.filter((r) => r.op === "write").map((r) => Math.round(r.at / 1000))).toEqual([8, 16, 18]);
 });
 
 test("unknown clone flags retain an unknown child state instead of copied assumptions", () => {
@@ -231,4 +237,33 @@ test("unsupported async I/O and successful privilege transitions reduce coverage
     [9, "splice(3, NULL, 4, NULL, 65536, 0) = -1 EBADF (Bad file descriptor)"],
   ]);
   expect(result.unsupported).toEqual(["io_uring_enter", "setresuid"]);
+});
+
+test("consecutive writes to one path by one process coalesce into the first write", () => {
+  const result = trace([
+    [9, 'open("/h/download", O_WRONLY|O_CREAT|O_TRUNC, 0644) = 3'],
+    [9, 'write(3, "a", 1) = 1'],
+    [9, 'pwrite64(3, "b", 1, 1) = 1'],
+    [9, 'writev(3, [{iov_base="c", iov_len=1}], 1) = 1'],
+    [9, "ftruncate(3, 3) = 0"],
+  ]);
+  expect(result.records.filter((r) => r.op === "write")).toEqual([expect.objectContaining({ op: "write", pid: 9, path: "/h/download" })]);
+  expect(Math.round(result.records.find((r) => r.op === "write")!.at / 1000)).toBe(2);
+});
+
+test("writes stay separate across another process or an intervening record", () => {
+  const result = trace([
+    [9, 'open("/h/file", O_RDWR) = 3'],
+    [9, "fork() = 10"],
+    [9, 'write(3, "a", 1) = 1'],
+    [10, 'write(3, "b", 1) = 1'],
+    [10, 'chmod("/h/file", 0600) = 0'],
+    [10, 'write(3, "c", 1) = 1'],
+    [10, 'write(3, "d", 1) = 1'],
+  ]);
+  expect(result.records.filter((r) => r.op === "write").map((r) => [r.pid, Math.round(r.at / 1000)])).toEqual([
+    [9, 3],
+    [10, 4],
+    [10, 6],
+  ]);
 });

@@ -79,3 +79,32 @@ test("Linux prefixes append only new metadata events; final close hashes the com
   expect(final.events).toHaveLength(2);
   expect(final.events[0]).toMatchObject({ type: "create", after: { hash: "a".repeat(64) } });
 });
+
+test("raw lines that retain nothing charge audit counters but not metadata", () => {
+  const budget = new CaptureBudget();
+  const stream = new StraceStreamParser({ roots: ["/scope"], budget });
+  stream.write(Buffer.from("10 1.0 close(99) = -1 EBADF (Bad file descriptor)\n".repeat(1000)));
+  stream.finish();
+  expect(budget.used.auditLines).toBe(1000);
+  expect(budget.used.metadataBytes).toBe(0);
+});
+
+test("an unfinished call is charged to metadata while it waits to resume", () => {
+  const budget = new CaptureBudget();
+  const stream = new StraceStreamParser({ roots: ["/scope"], budget });
+  stream.write(Buffer.from('10 1.0 write(3, "x", 1 <unfinished ...>\n'));
+  expect(budget.used.metadataBytes).toBeGreaterThan(0);
+});
+
+test("default limits accept a streamed download larger than the old 50,000-line ceiling", () => {
+  // Matches the shape of a chunked installer download: one ~100-byte strace line per 8 KiB write.
+  const chunks = 120_000;
+  const budget = new CaptureBudget();
+  const stream = new StraceStreamParser({ roots: ["/scope"], budget });
+  stream.write(Buffer.from('10 1.0 openat(AT_FDCWD, "/scope/bin", O_WRONLY|O_CREAT|O_TRUNC, 0755) = 3\n'));
+  const line = '10 2.0 write(3, "\\177ELF\\2\\1\\1\\0\\0\\0\\0\\0\\0\\0\\0\\0\\3\\0\\267\\0\\1\\0\\0\\0"..., 8192) = 8192\n';
+  for (let i = 0; i < chunks / 1000; i++) stream.write(Buffer.from(line.repeat(1000)));
+  const result = stream.finish();
+  expect(result.diagnostics.join(" ")).not.toContain("budget exhausted");
+  expect(budget.used.auditLines).toBe(chunks + 1);
+});

@@ -165,8 +165,9 @@ class StraceParser {
   }
 
   feed(rawLine: string): void {
+    // Raw lines are transient and already bounded by auditBytes; metadata is charged only for
+    // what the parser retains (records, descriptor state, unfinished calls).
     this.options.budget?.consume("auditLines", 1);
-    this.options.budget?.consume("metadataBytes", Buffer.byteLength(rawLine) + 256);
     const line = rawLine.replace(/\r$/, "").trimEnd();
     if (line.length === 0) return;
 
@@ -205,6 +206,7 @@ class StraceParser {
     if (!call) return;
 
     if (call.unfinished) {
+      this.options.budget?.consume("metadataBytes", Buffer.byteLength(call.args) + 256);
       this.pending.set(pidKey(prefix.pid), {
         at: prefix.at,
         pid: prefix.pid,
@@ -448,8 +450,16 @@ class StraceParser {
     this.emitWrite(at, pid, path);
   }
 
+  /**
+   * A run of content changes to one path by one process, with no other record in between, is one
+   * write: reconstruction samples the file once per record at close, so repeated records would only
+   * repeat the same event. Coalescing keeps a streamed download (thousands of chunked writes) from
+   * exhausting the capture budget while the first write keeps its time and attribution.
+   */
   private emitWrite(at: number, pid: number | undefined, path: AbsolutePath | undefined): void {
     if (path === undefined) return;
+    const last = this.records.at(-1);
+    if (last?.op === "write" && last.path === path && last.pid === pid) return;
     this.emit({ op: "write", at, pid, path });
   }
 
