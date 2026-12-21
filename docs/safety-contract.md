@@ -153,7 +153,18 @@ A rename retains the destination's captured before-state. Without destination
 evidence, the destination stays a mutation, never a newly owned file. A successful
 `RENAME_NOREPLACE` proves absence at the operation. Creation classification also
 requires known window-start absence or a prior observed creation in the window. A backup of the source is not a backup of an
-overwritten destination. `RENAME_EXCHANGE` retains both names and their separate
+overwritten destination.
+
+A successful `link`, or `linkat` with flags `0`, also proves that its new name was
+absent, because linking never replaces an existing name. The new name is recorded as
+a creation only when the linked object was itself created in the window and the
+baseline shows the name absent at window start. This covers installers that write a
+temporary file, link it into place and later rename newer versions over it. Links to
+older objects, other flags and unknown window-start state add no creation evidence.
+Every hard link still reduces coverage, and cleanup still refuses a file that has
+more than one link.
+
+`RENAME_EXCHANGE` retains both names and their separate
 window-start facts; it does not imply that the source disappeared.
 
 Whiteout/unknown flags, directory lineage without the evidence described below, a surviving ordinary source (including

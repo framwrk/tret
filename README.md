@@ -187,7 +187,8 @@ See [distribution and update recovery](docs/distribution.md).
 - Backups store eligible files within per-file and aggregate limits. Capture uses bounded scans, streamed fingerprints and private audit limits; see [resource limits and overrides](docs/capture-budgets.md). Exhausted or unreadable state remains unknown.
 - Without a permitted before-image, mutations and deletions remain unresolved. Default cleanup refuses them; an explicitly approved subset retains them by name.
 - `complete` reports no known loss in the selected tracing window. Cleanup and restoration still depend on the evidence for each effect.
-- Known Linux gaps: uncertain namespace changes, mmap writes, xattr/ownership changes, and hard links.
+- Known Linux gaps: uncertain namespace changes, mmap writes, xattr/ownership changes, and hard links
+  (only a link to a file created during the install is recorded, as a new file).
 - strace older than 6.5 does not recognize `fchmodat2`; Tret omits it from the trace set and reports partial coverage instead of refusing capture.
 - The CLI never selects fanotify automatically, even as root or with an adjacent helper / `TRET_FANOTIFY`. Development code must inject it explicitly; it always reports `partial`. Its observations have no automatic removal authority. Native event fidelity remains unverified.
 - macOS uses scoped snapshots. Eligible files with opt-in before-images can be compared by hash. Both modes can miss transient writes.
