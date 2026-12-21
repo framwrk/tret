@@ -9,12 +9,12 @@ weaker capture. `--yes` and `--allow-weaker-capture` retain their separate meani
 | -------------------------------------------------- | --------- | --------------------------------- |
 | Inspected nodes, across scans and effect inventory | 50,000    | `TRET_CAPTURE_MAX_NODES`          |
 | Recursive directory depth per root                 | 128       | `TRET_CAPTURE_MAX_DEPTH`          |
-| Accounted paths, stamps, audit records and events  | 32 MiB    | `TRET_CAPTURE_MAX_METADATA_BYTES` |
+| Paths, stamps, retained parser state and events    | 32 MiB    | `TRET_CAPTURE_MAX_METADATA_BYTES` |
 | Actual before-image content read                   | 64 MiB    | `TRET_CAPTURE_MAX_BACKUP_BYTES`   |
 | Actual fingerprint content read                    | 4 GiB     | `TRET_CAPTURE_MAX_HASH_BYTES`     |
 | Journal/effect events                              | 50,000    | `TRET_CAPTURE_MAX_EVENTS`         |
 | Raw audit bytes                                    | 16 MiB    | `TRET_CAPTURE_MAX_AUDIT_BYTES`    |
-| Raw audit lines, including malformed lines         | 50,000    | `TRET_CAPTURE_MAX_AUDIT_LINES`    |
+| Raw audit lines, including malformed lines         | 500,000   | `TRET_CAPTURE_MAX_AUDIT_LINES`    |
 | Active work per scan/persistence/close phase       | 30,000 ms | `TRET_CAPTURE_MAX_WORK_MS`        |
 | A single stored/read blob                          | 64 MiB    | `TRET_CAPTURE_MAX_BLOB_BYTES`     |
 | Blob directory, including atomic staging files     | 1 GiB     | `TRET_CAPTURE_MAX_STORE_BYTES`    |
@@ -105,7 +105,12 @@ These are capture and blob limits. [Recovery retention](recovery-retention.md)
 separately bounds operation/original evidence and exposes explicit discard/purge.
 Strace samples changed live prefixes at one-second intervals, at most 32 times.
 Prefix parsing charges each audit byte/line once; metadata reconstruction also
-uses the shared node/event/metadata counters. Prefixes avoid content hashes;
+uses the shared node/event/metadata counters. Raw strace lines are not retained, so
+they count only toward the audit byte and line limits. Metadata is charged for
+what the parser keeps: records, descriptor state and `<unfinished ...>` calls
+waiting to resume. Strace lines average about 100 bytes, so for normal traces the
+16 MiB byte limit binds first (roughly 150,000 lines, or about 1.2 GiB of 8 KiB
+download writes). The line limit stays as a guard against floods of tiny lines. Prefixes avoid content hashes;
 final reconstruction still runs on the closed trace. Snapshot backends retain
 only their baseline until close. Existing receipts pin
 their referenced blobs. No limit makes same-user private state tamper-proof or

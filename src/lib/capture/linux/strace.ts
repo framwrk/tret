@@ -165,8 +165,9 @@ class StraceParser {
   }
 
   feed(rawLine: string): void {
+    // Raw lines are transient and already bounded by auditBytes; metadata is charged only for
+    // what the parser retains (records, descriptor state, unfinished calls).
     this.options.budget?.consume("auditLines", 1);
-    this.options.budget?.consume("metadataBytes", Buffer.byteLength(rawLine) + 256);
     const line = rawLine.replace(/\r$/, "").trimEnd();
     if (line.length === 0) return;
 
@@ -205,6 +206,7 @@ class StraceParser {
     if (!call) return;
 
     if (call.unfinished) {
+      this.options.budget?.consume("metadataBytes", Buffer.byteLength(call.args) + 256);
       this.pending.set(pidKey(prefix.pid), {
         at: prefix.at,
         pid: prefix.pid,
