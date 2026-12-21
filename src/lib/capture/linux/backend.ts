@@ -3,6 +3,7 @@ import type { CaptureBackend, CaptureCommand, CaptureSession, CaptureStartOption
 import type { Journal, JournalEvent } from "../events";
 import type { LinuxTracer, LinuxTracerFactory, TracerAttachOptions } from "./tracer";
 import { MemoryBaseline, RealFsInspector, captureBaseline } from "./inspect";
+import { attachStrace, unrecognizedStraceSyscalls } from "./tracer";
 import { excludePrivateState, privateStateFilter } from "../self-state";
 import { existsSync, readFileSync } from "node:fs";
 import type { AbsolutePath } from "../../../types";
@@ -10,7 +11,6 @@ import type { BeforeImage } from "../content";
 import type { BlobId } from "../../storage";
 import { CaptureBudget } from "../budget";
 import type { TracerResult } from "./raw";
-import { attachStrace } from "./tracer";
 import { reconstruct } from "./reconstruct";
 
 /**
@@ -217,7 +217,7 @@ function defaultTracerFactoryForCurrentHost(command?: CaptureCommand): LinuxTrac
   return (attach) => attachDefaultTracer(attach, selection, command);
 }
 
-type DefaultTracerSelection = { stracePath: string };
+type DefaultTracerSelection = { stracePath: string; omittedSyscalls: string[] };
 
 /** Selects a tracer only when the host can plausibly attach it; this runs before the baseline scan. */
 function selectDefaultTracer(childLaunch = false): DefaultTracerSelection {
@@ -232,12 +232,12 @@ function selectDefaultTracer(childLaunch = false): DefaultTracerSelection {
   if (stracePath === null) {
     throw new Error('strace could not start: Executable not found in $PATH: "strace"');
   }
-  return { stracePath };
+  return { stracePath, omittedSyscalls: unrecognizedStraceSyscalls(stracePath) };
 }
 
 /** Attaches the previously selected tracer only after the baseline has been captured. */
 async function attachDefaultTracer(attach: TracerAttachOptions, selection: DefaultTracerSelection, command?: CaptureCommand): Promise<LinuxTracer> {
-  const tracer = await attachStrace(attach, { cwd: process.cwd(), stracePath: selection.stracePath, command });
+  const tracer = await attachStrace(attach, { cwd: process.cwd(), stracePath: selection.stracePath, omittedSyscalls: selection.omittedSyscalls, command });
   try { await requireAttached(tracer); }
   catch (error) {
     try { await tracer.stop(); } catch { /* Preserve the original attachment failure. */ }
