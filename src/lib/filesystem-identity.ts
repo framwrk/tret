@@ -39,39 +39,14 @@ export function filesystemIdentity(path: string): FilesystemIdentity | undefined
   }
 }
 
-/** Compare exactly, permitting only missing ancestors created by earlier successful restores. */
+/** Compare exactly; a component that appeared, disappeared or changed is a different identity. */
 export function sameFilesystemIdentity(
   expected: FilesystemIdentity | undefined,
   actual: FilesystemIdentity | undefined,
-  createdParents: ReadonlyMap<string, string> = new Map(),
 ): boolean {
   if (expected === undefined || actual === undefined) return expected === actual;
   return (
     Object.keys(expected).length === Object.keys(actual).length &&
-    Object.entries(expected).every(
-      ([path, identity]) =>
-        identity === actual[path] ||
-        (identity === null && createdParents.has(path) && createdParents.get(path) === actual[path]),
-    )
+    Object.entries(expected).every(([path, identity]) => identity === actual[path])
   );
-}
-
-export function rememberCreatedParents(
-  path: string,
-  before: FilesystemIdentity | undefined,
-  createdParents: Map<string, string>,
-): void {
-  if (before === undefined) return;
-  const after = filesystemIdentity(path);
-  for (const [parent, identity] of Object.entries(before)) {
-    if (parent === path || identity !== null) continue;
-    try {
-      if (!lstatSync(parent).isDirectory()) continue;
-    } catch {
-      // A successful write is not undone by a bookkeeping failure. No exemption is granted.
-      continue;
-    }
-    const created = after?.[parent];
-    if (typeof created === "string") createdParents.set(parent, created);
-  }
 }

@@ -1,7 +1,8 @@
 import type { UninstallAction, UninstallPlan, UninstallPlanner, UninstallVerification } from "./uninstall-planner";
 import { VerifiedUninstallPlanner, formatUninstallPlan, inspectPath } from "./uninstall-planner";
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { CleanupHome } from "./fixtures/cleanup";
 import type { RecordV3 } from "../types";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -30,426 +31,307 @@ function record(): RecordV3 {
 }
 
 const h = (char: string): string => char.repeat(64);
+const sha256 = (text: string): string => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 
-/** A verification map keyed by path; anything unlisted is absent. */
-function inspector(map: Record<string, UninstallVerification>): (path: string) => UninstallVerification {
-  return (path) => map[path] ?? { exists: false };
+const homes: CleanupHome[] = [];
+
+afterEach(() => {
+  for (const home of homes.splice(0)) home.dispose();
+});
+
+/** A throwaway HOME plus a record factory whose executable is not claimed anywhere on disk. */
+function testHome() {
+  const home = new CleanupHome();
+  homes.push(home);
+  const at = (path: string): string => join(home.path, path);
+  const target = (effects: Partial<RecordV3>): RecordV3 => ({ ...record(), executable: "", caseSensitive: true, owned: [], ...effects });
+  return { home, at, target };
 }
 
-/** A child-listing map keyed by directory; anything unlisted is empty. */
-function lister(map: Record<string, string[]>): (path: string) => string[] {
-  return (path) => map[path] ?? [];
+/** The decision for each path, in plan order, without the evidence a destructive action carries. */
+function decisions(plan: UninstallPlan): string[][] {
+  return plan.actions.map((action) => ["reason" in action ? `${action.action}: ${action.reason}` : action.action, action.path]);
 }
 
-function planFor(
-  record: RecordV3,
-  state: Record<string, UninstallVerification>,
-  options: {
-    force?: boolean;
-    otherRecords?: RecordV3[];
-    list?: Record<string, string[]>;
-    delegatedRoots?: string[];
-    skipNonEmptyOwnedDirectories?: boolean;
-  } = {},
-): Promise<UninstallPlan> {
-  const planner = new VerifiedUninstallPlanner(inspector(state), lister(options.list ?? {}), async () => undefined);
-  return planner.plan(record, {
-    force: options.force,
-    otherRecords: options.otherRecords,
-    delegatedRoots: options.delegatedRoots,
-    skipNonEmptyOwnedDirectories: options.skipNonEmptyOwnedDirectories,
-  });
+/** One owned file holding `current`, recorded with the fingerprint of `installed`, approved for removal. */
+async function approvedFile(installed: string, current: string) {
+  const context = testHome();
+  const file = context.at("tool");
+  writeFileSync(file, current);
+  const approved = await context.home.approved(
+    context.target({ owned: [{ path: file, kind: "file", installedHash: sha256(installed) }] }),
+    [file, "remove"],
+  );
+  return { ...context, file, approved };
 }
 
 describe("VerifiedUninstallPlanner fingerprints", () => {
   test("removes an owned file whose installed fingerprint still matches", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }] };
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "file", hash: h("b") } });
+    const { home, file, approved } = await approvedFile("installed", "installed");
+    const plan = await home.plan(approved);
 
+    const evidence = approved.evidence![0]!;
+    if (evidence.authority !== "user-approved") throw new Error("expected an approval");
     expect(plan.actions).toEqual([
-      {
-        action: "remove",
-        path: "/h/bin/tool",
-        kind: "file",
-        plannedState: { exists: true, kind: "file", hash: h("b") },
-      },
+      { action: "remove", path: file, kind: "file", plannedState: inspectPath(file), approval: evidence.approval },
     ]);
     expect(plan.incomplete).toBe(false);
   });
 
-  test("keeps a changed owned file and reports a modified conflict", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }] };
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "file", hash: h("d") } });
+  test("a matching fingerprint without an approval is not removable, even with force", async () => {
+    const { home, at, target } = testHome();
+    writeFileSync(at("tool"), "installed");
+    const unapproved = target({ owned: [{ path: at("tool"), kind: "file", installedHash: sha256("installed") }] });
 
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/bin/tool", reason: "modified" }]);
-    expect(plan.incomplete).toBe(true);
+    for (const force of [false, true]) {
+      const plan = await home.plan(unapproved, { force });
+      expect(plan.actions).toEqual([{ action: "conflict", path: at("tool"), reason: "unapproved" }]);
+      expect(plan.incomplete).toBe(true);
+    }
   });
 
-  test("force removes a changed owned file", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }] };
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "file", hash: h("d") } }, { force: true });
+  test("keeps a changed owned file and reports a modified conflict; force removes it", async () => {
+    const { home, file, approved } = await approvedFile("installed", "changed");
 
-    expect(plan.actions).toEqual([
-      {
-        action: "remove",
-        path: "/h/bin/tool",
-        kind: "file",
-        plannedState: { exists: true, kind: "file", hash: h("d") },
-      },
-    ]);
-    expect(plan.incomplete).toBe(false);
+    const kept = await home.plan(approved);
+    expect(kept.actions).toEqual([{ action: "conflict", path: file, reason: "modified" }]);
+    expect(kept.incomplete).toBe(true);
+
+    const forced = await home.plan(approved, { force: true });
+    expect(forced.actions).toMatchObject([{ action: "remove", path: file, kind: "file", plannedState: { hash: sha256("changed") } }]);
+    expect(forced.incomplete).toBe(false);
   });
 
-  test("force does not remove a file whose fingerprint is unavailable", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const }] };
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "file", hash: h("d") } }, { force: true });
+  test("an owned file with no recorded hash is unverified, not removed, even with force", async () => {
+    const { home, at, target } = testHome();
+    writeFileSync(at("tool"), "anything");
 
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/bin/tool", reason: "unverified" }]);
-    expect(plan.incomplete).toBe(true);
-  });
-
-  test("an owned path with no recorded hash is unverified, not removed", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const }] };
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "file", hash: h("d") } });
-
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/bin/tool", reason: "unverified" }]);
+    for (const force of [false, true]) {
+      const plan = await home.plan(target({ owned: [{ path: at("tool"), kind: "file" }] }), { force });
+      expect(plan.actions).toEqual([{ action: "conflict", path: at("tool"), reason: "unverified" }]);
+      expect(plan.incomplete).toBe(true);
+    }
   });
 
   test("a migrated unknown-kind path is never removed, even with force", async () => {
-    const target = { ...record(), owned: [{ path: "/h/legacy", kind: "unknown" as const }] };
-    const plan = await planFor(target, { "/h/legacy": { exists: true, kind: "file", hash: h("d") } }, { force: true });
+    const { home, at, target } = testHome();
+    writeFileSync(at("legacy"), "anything");
+    const plan = await home.plan(target({ owned: [{ path: at("legacy"), kind: "unknown" }] }), { force: true });
 
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/legacy", reason: "unverified" }]);
+    expect(plan.actions).toEqual([{ action: "conflict", path: at("legacy"), reason: "unverified" }]);
   });
 
   test("skips an already-absent owned path", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/gone", kind: "file" as const, installedHash: h("b") }] };
-    const plan = await planFor(target, {});
+    const { home, at, target } = testHome();
+    const plan = await home.plan(target({ owned: [{ path: at("gone"), kind: "file", installedHash: h("b") }] }));
 
-    expect(plan.actions).toEqual([{ action: "skip", path: "/h/bin/gone", reason: "absent" }]);
+    expect(plan.actions).toEqual([{ action: "skip", path: at("gone"), reason: "absent" }]);
     expect(plan.incomplete).toBe(false);
   });
 
   test("verifies a symlink by its recorded target, not the bytes it points at", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/link", kind: "symlink" as const, linkTarget: "/h/tool" }] };
-    const match = await planFor(target, { "/h/bin/link": { exists: true, kind: "symlink", linkTarget: "/h/tool" } });
-    expect(match.actions).toEqual([
-      {
-        action: "remove",
-        path: "/h/bin/link",
-        kind: "symlink",
-        plannedState: { exists: true, kind: "symlink", linkTarget: "/h/tool" },
-      },
-    ]);
-
-    const mismatch = await planFor(target, { "/h/bin/link": { exists: true, kind: "symlink", linkTarget: "/h/other" } });
-    expect(mismatch.actions).toEqual([{ action: "conflict", path: "/h/bin/link", reason: "modified" }]);
-
-    const forced = await planFor(
-      target,
-      { "/h/bin/link": { exists: true, kind: "symlink", linkTarget: "/h/other" } },
-      { force: true },
+    const { home, at, target } = testHome();
+    symlinkSync("installed-target", at("same"));
+    symlinkSync("other-target", at("changed"));
+    const approved = await home.approved(
+      target({ owned: ["same", "changed"].map((name) => ({ path: at(name), kind: "symlink", linkTarget: "installed-target" })) }),
+      [at("same"), "remove"],
+      [at("changed"), "remove"],
     );
-    expect(forced.actions).toEqual([
-      {
-        action: "remove",
-        path: "/h/bin/link",
-        kind: "symlink",
-        plannedState: { exists: true, kind: "symlink", linkTarget: "/h/other" },
-      },
-    ]);
+
+    const plan = await home.plan(approved);
+    expect(plan.actions[0]).toMatchObject({ action: "remove", path: at("same"), kind: "symlink", plannedState: { linkTarget: "installed-target" } });
+    expect(plan.actions[1]).toEqual({ action: "conflict", path: at("changed"), reason: "modified" });
+
+    const forced = await home.plan(approved, { force: true });
+    expect(forced.actions[1]).toMatchObject({ action: "remove", path: at("changed"), kind: "symlink", plannedState: { linkTarget: "other-target" } });
   });
 
   test("force does not remove a symlink whose target is unavailable", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/link", kind: "symlink" as const }] };
-    const plan = await planFor(
-      target,
-      { "/h/bin/link": { exists: true, kind: "symlink", linkTarget: "/h/other" } },
-      { force: true },
-    );
+    const { home, at, target } = testHome();
+    symlinkSync("other-target", at("link"));
+    const plan = await home.plan(target({ owned: [{ path: at("link"), kind: "symlink" }] }), { force: true });
 
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/bin/link", reason: "unverified" }]);
+    expect(plan.actions).toEqual([{ action: "conflict", path: at("link"), reason: "unverified" }]);
   });
 
-  test("a recorded kind that no longer matches is a diverged conflict", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }] };
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "directory" } });
+  test("a recorded kind that no longer matches is a diverged conflict, even with force", async () => {
+    const { home, file, approved } = await approvedFile("installed", "installed");
+    rmSync(file);
+    mkdirSync(file);
 
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/bin/tool", reason: "diverged" }]);
+    for (const force of [false, true]) {
+      const plan = await home.plan(approved, { force });
+      expect(plan.actions).toEqual([{ action: "conflict", path: file, reason: "diverged" }]);
+    }
   });
 });
 
 describe("VerifiedUninstallPlanner directories", () => {
+  /** An approved owned directory holding one owned file. */
+  async function approvedTree() {
+    const context = testHome();
+    const dir = context.at("dir");
+    const tool = join(dir, "tool");
+    mkdirSync(dir);
+    writeFileSync(tool, "installed");
+    const approved = await context.home.approved(
+      context.target({
+        owned: [
+          { path: dir, kind: "directory" },
+          { path: tool, kind: "file", installedHash: sha256("installed") },
+        ],
+      }),
+      [dir, "remove"],
+    );
+    return { ...context, dir, tool, approved };
+  }
+
   test("removes owned files before their owned directory, deepest first", async () => {
-    const target = {
-      ...record(),
-      owned: [
-        { path: "/h/dir", kind: "directory" as const },
-        { path: "/h/dir/tool", kind: "file" as const, installedHash: h("b") },
-      ],
-    };
-    const plan = await planFor(
-      target,
-      { "/h/dir": { exists: true, kind: "directory" }, "/h/dir/tool": { exists: true, kind: "file", hash: h("b") } },
-      { list: { "/h/dir": ["/h/dir/tool"] } },
-    );
+    const { home, dir, tool, approved } = await approvedTree();
+    const plan = await home.plan(approved);
 
-    expect(plan.actions).toEqual([
-      {
-        action: "remove",
-        path: "/h/dir/tool",
-        kind: "file",
-        plannedState: { exists: true, kind: "file", hash: h("b") },
-      },
-      { action: "remove", path: "/h/dir", kind: "directory", plannedState: { exists: true, kind: "directory" } },
+    expect(decisions(plan)).toEqual([
+      ["remove", tool],
+      ["remove", dir],
     ]);
     expect(plan.incomplete).toBe(false);
   });
 
-  test("keeps an owned directory that still holds user files and reports a conflict", async () => {
-    const target = { ...record(), owned: [{ path: "/h/dir", kind: "directory" as const }] };
-    const plan = await planFor(
-      target,
-      { "/h/dir": { exists: true, kind: "directory" } },
-      { list: { "/h/dir": ["/h/dir/user.txt"] } },
-    );
+  test("keeps an owned directory that still holds user files, even with force", async () => {
+    const { home, dir, tool, approved } = await approvedTree();
+    writeFileSync(join(dir, "user.txt"), "mine");
 
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/dir", reason: "not-empty" }]);
-    expect(plan.incomplete).toBe(true);
-  });
-
-  test("forced replacement skips a non-empty owned directory without recursing into it", async () => {
-    const target = { ...record(), owned: [{ path: "/h/dir", kind: "directory" as const }] };
-    const plan = await planFor(
-      target,
-      { "/h/dir": { exists: true, kind: "directory" } },
-      { force: true, skipNonEmptyOwnedDirectories: true, list: { "/h/dir": ["/h/dir/other-tool.conf"] } },
-    );
-
-    // The shared directory and the other tool's file are left alone, and the leftover never blocks
-    // the replacement record.
-    expect(plan.actions).toEqual([{ action: "skip", path: "/h/dir", reason: "not-empty" }]);
-    expect(plan.incomplete).toBe(false);
-  });
-
-  test("forced replacement still blocks diverged and unverified paths", async () => {
-    const target = {
-      ...record(),
-      owned: [
-        { path: "/h/dir", kind: "directory" as const },
-        { path: "/h/diverged", kind: "file" as const, installedHash: h("b") },
-        { path: "/h/unverified", kind: "file" as const },
-      ],
-    };
-    const plan = await planFor(
-      target,
-      {
-        "/h/dir": { exists: true, kind: "directory" },
-        "/h/diverged": { exists: true, kind: "directory" },
-        "/h/unverified": { exists: true, kind: "file", hash: h("d") },
-      },
-      { force: true, skipNonEmptyOwnedDirectories: true, list: { "/h/dir": ["/h/dir/other-tool.conf"] } },
-    );
-
-    expect(plan.actions).toEqual([
-      { action: "skip", path: "/h/dir", reason: "not-empty" },
-      { action: "conflict", path: "/h/diverged", reason: "diverged" },
-      { action: "conflict", path: "/h/unverified", reason: "unverified" },
-    ]);
-    expect(plan.incomplete).toBe(true);
+    for (const force of [false, true]) {
+      const plan = await home.plan(approved, { force });
+      expect(decisions(plan)).toEqual([
+        ["remove", tool],
+        ["conflict: not-empty", dir],
+      ]);
+      expect(plan.incomplete).toBe(true);
+    }
   });
 
   test("a kept owned child blocks its parent directory from being removed", async () => {
-    const target = {
-      ...record(),
-      owned: [
-        { path: "/h/dir", kind: "directory" as const },
-        { path: "/h/dir/tool", kind: "file" as const, installedHash: h("b") },
-      ],
-    };
-    const plan = await planFor(
-      target,
-      { "/h/dir": { exists: true, kind: "directory" }, "/h/dir/tool": { exists: true, kind: "file", hash: h("changed") } },
-      { list: { "/h/dir": ["/h/dir/tool"] } },
-    );
+    const { home, dir, tool, approved } = await approvedTree();
+    writeFileSync(tool, "changed");
 
-    expect(plan.actions).toEqual([
-      { action: "conflict", path: "/h/dir/tool", reason: "modified" },
-      { action: "conflict", path: "/h/dir", reason: "not-empty" },
+    const plan = await home.plan(approved);
+    expect(decisions(plan)).toEqual([
+      ["conflict: modified", tool],
+      ["conflict: not-empty", dir],
     ]);
   });
-});
 
-describe("VerifiedUninstallPlanner delegated roots", () => {
-  test("a delegated root counts as gone so an owned ancestor can be removed, not reported not-empty", async () => {
-    const target = {
-      ...record(),
-      owned: [
-        { path: "/h/agent", kind: "directory" as const },
-        { path: "/h/agent/bin", kind: "directory" as const },
-        { path: "/h/agent/bin/pi", kind: "file" as const, installedHash: h("b") },
-      ],
-    };
-    const state = {
-      "/h/agent": { exists: true, kind: "directory" as const },
-      "/h/agent/bin": { exists: true, kind: "directory" as const },
-      "/h/agent/bin/pi": { exists: true, kind: "file" as const, hash: h("b") },
-    };
-    // `agent` also holds the delegated managed root, whose untracked payload the record never owns.
-    const list = {
-      "/h/agent": ["/h/agent/bin", "/h/agent/install"],
-      "/h/agent/bin": ["/h/agent/bin/pi"],
-    };
+  test("a shared home folder is never planned for removal, whatever this plan empties", async () => {
+    const { home, at, target } = testHome();
+    const files = [at(".cache/mytool"), at(".config/mytool")];
+    for (const file of files) {
+      mkdirSync(join(file, ".."));
+      writeFileSync(file, "installed");
+    }
+    // The user's own entry carries the tool's name but was never recorded, so nothing matches it by name.
+    mkdirSync(at(".config/nested"));
+    writeFileSync(at(".config/nested/mytool"), "mine");
+    const approved = await home.approved(
+      target({
+        owned: [
+          { path: at(".cache"), kind: "directory" },
+          { path: at(".config"), kind: "directory" },
+          ...files.map((path) => ({ path, kind: "file" as const, installedHash: sha256("installed") })),
+        ],
+      }),
+      [files[0]!, "remove"],
+      [files[1]!, "remove"],
+    );
 
-    const without = await planFor(target, state, { list });
-    expect(without.actions).toEqual([
-      {
-        action: "remove",
-        path: "/h/agent/bin/pi",
-        kind: "file",
-        plannedState: { exists: true, kind: "file", hash: h("b") },
-      },
-      {
-        action: "remove",
-        path: "/h/agent/bin",
-        kind: "directory",
-        plannedState: { exists: true, kind: "directory" },
-      },
-      { action: "conflict", path: "/h/agent", reason: "not-empty" },
+    const plan = await home.plan(approved, { force: true });
+    expect(decisions(plan)).toEqual([
+      ["remove", files[0]!],
+      ["remove", files[1]!],
+      ["conflict: protected-root", at(".cache")],
+      ["conflict: not-empty", at(".config")],
     ]);
-    expect(without.incomplete).toBe(true);
-
-    const withRoot = await planFor(target, state, { list, delegatedRoots: ["/h/agent/install"] });
-    expect(withRoot.actions).toEqual([
-      {
-        action: "remove",
-        path: "/h/agent/bin/pi",
-        kind: "file",
-        plannedState: { exists: true, kind: "file", hash: h("b") },
-      },
-      {
-        action: "remove",
-        path: "/h/agent/bin",
-        kind: "directory",
-        plannedState: { exists: true, kind: "directory" },
-      },
-      { action: "remove", path: "/h/agent", kind: "directory", plannedState: { exists: true, kind: "directory" } },
-    ]);
-    expect(withRoot.incomplete).toBe(false);
+    const result = await home.apply(plan);
+    expect(result.removed).toEqual(files);
+    expect(existsSync(at(".cache"))).toBe(true);
+    expect(readFileSync(at(".config/nested/mytool"), "utf8")).toBe("mine");
   });
 });
 
 describe("VerifiedUninstallPlanner restore and delete", () => {
-  test("restores a mutation only while the installed state still matches", async () => {
-    const target = {
-      ...record(),
-      owned: [],
-      mutated: [{ path: "/h/rc", installedHash: h("b"), beforeBlob: "blob-1" }],
-    };
-    const plan = await planFor(target, { "/h/rc": { exists: true, kind: "file", hash: h("b") } });
+  /** A mutated file with an approved restore; `mode` is its recorded pre-install mode. */
+  async function approvedMutation(mode?: number) {
+    const context = testHome();
+    const file = context.at("rc");
+    writeFileSync(file, "installed");
+    const beforeBlob = await context.home.blob("before");
+    const approved = await context.home.approved(
+      context.target({ mutated: [{ path: file, installedHash: sha256("installed"), beforeBlob, ...(mode === undefined ? {} : { mode }) }] }),
+      [file, "restore"],
+    );
+    return { ...context, file, beforeBlob, approved };
+  }
 
+  test("restores a mutation only while the installed state still matches", async () => {
+    const { home, file, beforeBlob, approved } = await approvedMutation();
+    const plan = await home.plan(approved);
     expect(plan.actions).toEqual([
-      {
-        action: "restore",
-        path: "/h/rc",
-        kind: "file",
-        beforeBlob: "blob-1",
-        plannedState: { exists: true, kind: "file", hash: h("b") },
-      },
+      { action: "restore", path: file, kind: "file", beforeBlob, plannedState: inspectPath(file), approval: expect.any(Object) },
     ]);
+
+    writeFileSync(file, "user edit");
+    const changed = await home.plan(approved);
+    expect(changed.actions).toEqual([{ action: "conflict", path: file, reason: "diverged" }]);
   });
 
   test("a restore carries the recorded pre-install mode of a mutation", async () => {
-    const target = {
-      ...record(),
-      owned: [],
-      mutated: [{ path: "/h/rc", installedHash: h("b"), beforeBlob: "blob-1", mode: 0o640 }],
-    };
-    const plan = await planFor(target, { "/h/rc": { exists: true, kind: "file", hash: h("b") } });
-
-    expect(plan.actions).toEqual([
-      {
-        action: "restore",
-        path: "/h/rc",
-        kind: "file",
-        beforeBlob: "blob-1",
-        mode: 0o640,
-        plannedState: { exists: true, kind: "file", hash: h("b") },
-      },
-    ]);
+    const { home, file, beforeBlob, approved } = await approvedMutation(0o640);
+    const plan = await home.plan(approved);
+    expect(plan.actions).toMatchObject([{ action: "restore", path: file, beforeBlob, mode: 0o640 }]);
   });
 
-  test("a restore carries the recorded pre-install mode of a deletion", async () => {
-    const target = { ...record(), owned: [], mutated: [], deleted: [{ path: "/h/gone", beforeBlob: "blob-2", mode: 0o600 }] };
-    const plan = await planFor(target, {});
+  test("restores a recorded deletion with its mode only while the path is still absent", async () => {
+    const { home, at, target } = testHome();
+    const beforeBlob = await home.blob("original");
+    const approved = await home.approved(target({ deleted: [{ path: at("gone"), beforeBlob, mode: 0o600 }] }), [at("gone"), "restore"]);
 
-    expect(plan.actions).toEqual([
-      {
-        action: "restore",
-        path: "/h/gone",
-        kind: "file",
-        beforeBlob: "blob-2",
-        mode: 0o600,
-        plannedState: { exists: false },
-      },
-    ]);
-  });
-
-  test("preserves a diverged mutation and reports a conflict", async () => {
-    const target = {
-      ...record(),
-      owned: [],
-      mutated: [{ path: "/h/rc", installedHash: h("b"), beforeBlob: "blob-1" }],
-    };
-    const plan = await planFor(target, { "/h/rc": { exists: true, kind: "file", hash: h("user") } });
-
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/rc", reason: "diverged" }]);
-  });
-
-  test("a mutation with no before-image is detect-only and does not block", async () => {
-    const target = { ...record(), owned: [], mutated: [{ path: "/h/rc", installedHash: h("b") }] };
-    const plan = await planFor(target, { "/h/rc": { exists: true, kind: "file", hash: h("b") } });
-
-    expect(plan.actions).toEqual([{ action: "detected", path: "/h/rc", kind: "mutated" }]);
-    expect(plan.incomplete).toBe(false);
-  });
-
-  test("a diverged mutation with no before-image is still detect-only, not a blocking conflict", async () => {
-    const target = { ...record(), owned: [], mutated: [{ path: "/h/rc", installedHash: h("b") }] };
-    const plan = await planFor(target, { "/h/rc": { exists: true, kind: "file", hash: h("user") } });
-
-    expect(plan.actions).toEqual([{ action: "detected", path: "/h/rc", kind: "mutated" }]);
-    expect(plan.incomplete).toBe(false);
-  });
-
-  test("an unreadable mutation is reported as unreadable", async () => {
-    const target = {
-      ...record(),
-      owned: [],
-      mutated: [{ path: "/h/rc", installedHash: h("b"), beforeBlob: "blob-1" }],
-    };
-    const plan = await planFor(target, { "/h/rc": { exists: true, kind: "file" } });
-
-    expect(plan.actions).toEqual([{ action: "conflict", path: "/h/rc", reason: "unreadable" }]);
-  });
-
-  test("restores a recorded deletion only while the path is still absent", async () => {
-    const target = { ...record(), owned: [], mutated: [], deleted: [{ path: "/h/gone", beforeBlob: "blob-2" }] };
-    const restored = await planFor(target, {});
-    expect(restored.actions).toEqual([
-      { action: "restore", path: "/h/gone", kind: "file", beforeBlob: "blob-2", plannedState: { exists: false } },
+    const plan = await home.plan(approved);
+    expect(plan.actions).toMatchObject([
+      { action: "restore", path: at("gone"), kind: "file", beforeBlob, mode: 0o600, plannedState: { exists: false } },
     ]);
 
-    const recreated = await planFor(target, { "/h/gone": { exists: true, kind: "file", hash: h("x") } });
-    expect(recreated.actions).toEqual([{ action: "conflict", path: "/h/gone", reason: "diverged" }]);
+    writeFileSync(at("gone"), "recreated");
+    const recreated = await home.plan(approved);
+    expect(recreated.actions).toEqual([{ action: "conflict", path: at("gone"), reason: "diverged" }]);
   });
 
-  test("a deletion with no before-image is detect-only and does not block", async () => {
-    const target = { ...record(), owned: [], mutated: [], deleted: [{ path: "/h/gone" }] };
-    const plan = await planFor(target, {});
+  test("a mutation with no before-image blocks completion, whether or not it diverged", async () => {
+    const { home, at, target } = testHome();
+    const changed = target({ mutated: [{ path: at("rc"), installedHash: sha256("installed") }] });
 
-    expect(plan.actions).toEqual([{ action: "detected", path: "/h/gone", kind: "deleted" }]);
-    expect(plan.incomplete).toBe(false);
+    for (const content of ["installed", "user edit"]) {
+      writeFileSync(at("rc"), content);
+      const plan = await home.plan(changed);
+      expect(plan.actions).toEqual([{ action: "conflict", path: at("rc"), reason: "restoration-unavailable" }]);
+      expect(plan.incomplete).toBe(true);
+    }
+  });
+
+  test("a deletion with no before-image blocks completion", async () => {
+    const { home, at, target } = testHome();
+    const plan = await home.plan(target({ deleted: [{ path: at("gone") }] }));
+
+    expect(plan.actions).toEqual([{ action: "conflict", path: at("gone"), reason: "restoration-unavailable" }]);
+    expect(plan.incomplete).toBe(true);
+  });
+
+  test.skipIf(process.getuid?.() === 0)("an unreadable mutation is reported as unreadable", async () => {
+    const { home, file, approved } = await approvedMutation();
+    chmodSync(file, 0o000);
+    const plan = await home.plan(approved);
+
+    expect(plan.actions).toEqual([{ action: "conflict", path: file, reason: "unreadable" }]);
   });
 });
 
@@ -470,184 +352,170 @@ describe("inspectPath non-regular nodes", () => {
 
 describe("VerifiedUninstallPlanner shared ownership", () => {
   test("another record claiming the path blocks removal even when forced", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }] };
-    const state = { "/h/bin/tool": { exists: true, kind: "file", hash: h("b") } } satisfies Record<
-      string,
-      UninstallVerification
-    >;
-    const other: RecordV3 = {
-      ...record(),
-      id: "rec-2",
-      name: "other",
-      owned: [{ path: "/h/bin/tool", kind: "file", installedHash: h("b") }],
-    };
+    const { home, file, approved } = await approvedFile("installed", "installed");
+    const other: RecordV3 = { ...approved, id: "rec-2", name: "other" };
 
-    const blocked = await planFor(target, state, { otherRecords: [other] });
-    expect(blocked.actions).toEqual([{ action: "conflict", path: "/h/bin/tool", reason: "shared-owner" }]);
-
-    const forced = await planFor(target, state, { otherRecords: [other], force: true });
-    expect(forced.actions).toEqual([{ action: "conflict", path: "/h/bin/tool", reason: "shared-owner" }]);
+    for (const force of [false, true]) {
+      const plan = await home.plan(approved, { otherRecords: [other], force });
+      expect(plan.actions).toEqual([{ action: "conflict", path: file, reason: "shared-owner" }]);
+    }
   });
 
-  test("another record claiming a detect-only mutation still blocks when forced", async () => {
-    const target = { ...record(), owned: [], mutated: [{ path: "/h/rc", installedHash: h("b") }] };
-    const state = { "/h/rc": { exists: true, kind: "file", hash: h("b") } } satisfies Record<string, UninstallVerification>;
-    const other: RecordV3 = {
-      ...record(),
-      id: "rec-2",
-      name: "other",
-      owned: [],
-      mutated: [{ path: "/h/rc", installedHash: h("b") }],
-    };
-
-    const blocked = await planFor(target, state, { otherRecords: [other] });
-    expect(blocked.actions).toEqual([{ action: "conflict", path: "/h/rc", reason: "shared-owner" }]);
-    expect(blocked.incomplete).toBe(true);
+  test("another record claiming a mutation without a before-image is a shared conflict first", async () => {
+    const { home, at, target } = testHome();
+    writeFileSync(at("rc"), "installed");
+    const mine = target({ mutated: [{ path: at("rc"), installedHash: sha256("installed") }] });
+    const other: RecordV3 = { ...mine, id: "rec-2", name: "other" };
 
     // Force cannot relinquish another record's claim.
-    const forced = await planFor(target, state, { otherRecords: [other], force: true });
-    expect(forced.actions).toEqual([{ action: "conflict", path: "/h/rc", reason: "shared-owner" }]);
-    expect(forced.incomplete).toBe(true);
+    for (const force of [false, true]) {
+      const plan = await home.plan(mine, { otherRecords: [mine, other], force });
+      expect(plan.actions).toEqual([{ action: "conflict", path: at("rc"), reason: "shared-owner" }]);
+      expect(plan.incomplete).toBe(true);
+    }
+
+    // Dropping one claim leaves the remaining owner with a change it still cannot restore.
+    const resolved = unclaimSharedPath(mine, at("rc"), [mine, other]);
+    if (!resolved.ok) throw new Error("expected the shared claim to be resolved");
+    const owner = await home.plan(other, { otherRecords: [resolved.record, other] });
+    expect(owner.actions).toEqual([{ action: "conflict", path: at("rc"), reason: "restoration-unavailable" }]);
   });
 
   test("case-variant claims are shared only where a record's filesystem is case-insensitive (D10)", async () => {
-    const target = {
-      ...record(),
-      caseSensitive: true,
-      owned: [{ path: "/h/bin/Tool", kind: "file" as const, installedHash: h("b") }],
-    };
-    const state = { "/h/bin/Tool": { exists: true, kind: "file", hash: h("b") } } satisfies Record<
-      string,
-      UninstallVerification
-    >;
+    const { home, at, target } = testHome();
+    writeFileSync(at("Tool"), "installed");
+    const approved = await home.approved(
+      target({ owned: [{ path: at("Tool"), kind: "file", installedHash: sha256("installed") }] }),
+      [at("Tool"), "remove"],
+    );
     const other: RecordV3 = {
-      ...record(),
+      ...target({ owned: [{ path: at("tool"), kind: "file", installedHash: sha256("installed") }] }),
       id: "rec-2",
       name: "other",
-      caseSensitive: true,
-      owned: [{ path: "/h/bin/tool", kind: "file", installedHash: h("b") }],
     };
 
-    // Both filesystems are case-sensitive: the two spellings name different files.
-    const distinct = await planFor(target, state, { otherRecords: [other] });
-    expect(distinct.actions).toEqual([
-      { action: "remove", path: "/h/bin/Tool", kind: "file", plannedState: { exists: true, kind: "file", hash: h("b") } },
-    ]);
+    // Both records are case-sensitive: the spellings name different files unless this disk folds them.
+    const distinct = await home.plan(approved, { otherRecords: [other] });
+    expect(decisions(distinct)).toEqual([[existsSync(at("tool")) ? "conflict: shared-owner" : "remove", at("Tool")]]);
 
     // The other record's filesystem was case-insensitive, so its claim names this same file.
-    const othersInsensitive = await planFor(target, state, { otherRecords: [{ ...other, caseSensitive: false }] });
-    expect(othersInsensitive.actions).toEqual([{ action: "conflict", path: "/h/bin/Tool", reason: "shared-owner" }]);
+    const othersInsensitive = await home.plan(approved, { otherRecords: [{ ...other, caseSensitive: false }] });
+    expect(othersInsensitive.actions).toEqual([{ action: "conflict", path: at("Tool"), reason: "shared-owner" }]);
 
     // So does the planned record's own filesystem being case-insensitive.
-    const selfInsensitive = await planFor({ ...target, caseSensitive: false }, state, { otherRecords: [other] });
-    expect(selfInsensitive.actions).toEqual([{ action: "conflict", path: "/h/bin/Tool", reason: "shared-owner" }]);
+    const selfInsensitive = await home.plan({ ...approved, caseSensitive: false }, { otherRecords: [other] });
+    expect(selfInsensitive.actions).toEqual([{ action: "conflict", path: at("Tool"), reason: "shared-owner" }]);
   });
 });
 
 describe("VerifiedUninstallPlanner sudo awareness", () => {
-  test("a root-privileged record with unknown ownership requires sudo", async () => {
-    const target = {
-      ...record(),
-      privilege: "root" as const,
-      owned: [{ path: "/usr/local/bin/tool", kind: "file" as const, installedHash: h("b") }],
-    };
-    const plan = await planFor(target, { "/usr/local/bin/tool": { exists: true, kind: "file", hash: h("b") } });
+  /** Plans an approved removal with the real inspection, replacing only the owner it reports. */
+  async function requiresSudo(uid: number | undefined, privilege: RecordV3["privilege"]): Promise<boolean> {
+    const { home, approved } = await approvedFile("installed", "installed");
+    const inspect = (path: string): UninstallVerification => ({ ...inspectPath(path), uid });
+    const plan = await new VerifiedUninstallPlanner(inspect).plan({ ...approved, privilege }, { home: home.path });
+    expect(plan.actions).toMatchObject([{ action: "remove" }]);
+    return plan.requiresSudo;
+  }
 
-    expect(plan.requiresSudo).toBe(true);
+  test("a root-privileged record with unknown ownership requires sudo", async () => {
+    expect(await requiresSudo(undefined, "root")).toBe(true);
   });
 
   test("a root-owned path requires sudo only when this process cannot write it", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }] };
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "file", hash: h("b"), uid: 0 } });
-    const expected = process.getuid?.() !== 0;
-
-    expect(plan.requiresSudo).toBe(expected);
+    expect(await requiresSudo(0, "user")).toBe(process.getuid?.() !== 0);
   });
 
   test("a user-owned path never requires sudo", async () => {
-    const target = { ...record(), owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }] };
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "file", hash: h("b"), uid: 501 } });
-
-    expect(plan.requiresSudo).toBe(false);
+    expect(await requiresSudo(501, "user")).toBe(false);
   });
 });
 
 describe("dry-run parity", () => {
   test("planning is deterministic and dry-run enumerates the same actions as apply", async () => {
-    const target = {
-      ...record(),
-      owned: [
-        { path: "/h/dir", kind: "directory" as const },
-        { path: "/h/dir/tool", kind: "file" as const, installedHash: h("b") },
-        { path: "/h/bin/changed", kind: "file" as const, installedHash: h("b") },
-      ],
-      mutated: [{ path: "/h/rc", installedHash: h("b"), beforeBlob: "blob-1" }],
-      deleted: [{ path: "/h/gone", beforeBlob: "blob-2" }],
-    };
-    const state = {
-      "/h/dir": { exists: true, kind: "directory" as const },
-      "/h/dir/tool": { exists: true, kind: "file" as const, hash: h("b") },
-      "/h/bin/changed": { exists: true, kind: "file" as const, hash: h("changed") },
-      "/h/rc": { exists: true, kind: "file" as const, hash: h("b") },
-    };
+    const { home, at, target } = testHome();
+    mkdirSync(at("dir"));
+    mkdirSync(at("apps"));
+    writeFileSync(at("dir/tool"), "installed");
+    writeFileSync(at("apps/changed"), "changed");
+    writeFileSync(at("rc"), "installed");
+    const installedHash = sha256("installed");
+    const beforeBlob = await home.blob("before");
+    const approved = await home.approved(
+      target({
+        owned: [
+          { path: at("dir"), kind: "directory" },
+          { path: at("dir/tool"), kind: "file", installedHash },
+          { path: at("apps/changed"), kind: "file", installedHash },
+        ],
+        mutated: [{ path: at("rc"), installedHash, beforeBlob }],
+        deleted: [{ path: at("gone"), beforeBlob }],
+      }),
+      [at("dir"), "remove"],
+      [at("rc"), "restore"],
+      [at("gone"), "restore"],
+    );
 
-    const first = await planFor(target, state, { list: { "/h/dir": ["/h/dir/tool"] } });
-    const second = await planFor(target, state, { list: { "/h/dir": ["/h/dir/tool"] } });
-    expect(second).toEqual(first);
-
-    const dry = formatUninstallPlan(first, "dry-run");
-    const real = formatUninstallPlan(first, "apply");
+    const first = await home.plan(approved);
+    expect(await home.plan(approved)).toEqual(first);
 
     // Every action is enumerated in both, in the same order, with only the verb differing. The
     // observed caveat leads the destructive lines, so a heuristic record is never shown as proven.
     expect(first.actions.map((action) => action.action)).toEqual(["remove", "conflict", "remove", "restore", "restore"]);
     expect(first.confidence).toBe("observed");
-    expect(dry).toEqual([
+    expect(formatUninstallPlan(first, "dry-run")).toEqual([
       "note: these paths are observed, not proven to belong to this tool",
-      "would remove /h/dir/tool (observed, not proven)",
-      "conflict /h/bin/changed (modified)",
-      "would remove /h/dir (observed, not proven)",
-      "would restore /h/rc (observed, not proven)",
-      "would restore /h/gone (observed, not proven)",
+      `would remove ${at("dir/tool")} (observed, not proven)`,
+      `conflict ${at("apps/changed")} (modified)`,
+      `would remove ${at("dir")} (observed, not proven)`,
+      `would restore ${at("rc")} (observed, not proven)`,
+      `would restore ${at("gone")} (observed, not proven)`,
     ]);
-    expect(real).toEqual([
+    expect(formatUninstallPlan(first, "apply")).toEqual([
       "note: these paths are observed, not proven to belong to this tool",
-      "remove /h/dir/tool (observed, not proven)",
-      "keep /h/bin/changed (modified)",
-      "remove /h/dir (observed, not proven)",
-      "restore /h/rc (observed, not proven)",
-      "restore /h/gone (observed, not proven)",
+      `remove ${at("dir/tool")} (observed, not proven)`,
+      `keep ${at("apps/changed")} (modified)`,
+      `remove ${at("dir")} (observed, not proven)`,
+      `restore ${at("rc")} (observed, not proven)`,
+      `restore ${at("gone")} (observed, not proven)`,
     ]);
   });
 
   test("a complete window still cannot supply per-object ownership proof", async () => {
-    const target = {
-      ...record(),
-      capture: { backend: "linux-fanotify", completeness: "complete" as const, segments: [] },
-      owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }],
-    };
-
-    const plan = await planFor(target, { "/h/bin/tool": { exists: true, kind: "file", hash: h("b") } });
+    const { home, file, approved } = await approvedFile("installed", "installed");
+    const plan = await home.plan({ ...approved, capture: { ...approved.capture, backend: "linux-fanotify", completeness: "complete" } });
 
     expect(plan.confidence).toBe("observed");
-    expect(plan.actions).toEqual([
-      { action: "remove", path: "/h/bin/tool", kind: "file", plannedState: { exists: true, kind: "file", hash: h("b") } },
+    expect(formatUninstallPlan(plan, "dry-run")).toEqual([
+      "note: these paths are observed, not proven to belong to this tool",
+      `would remove ${file} (observed, not proven)`,
     ]);
-    expect(formatUninstallPlan(plan, "dry-run")).toEqual(["note: these paths are observed, not proven to belong to this tool", "would remove /h/bin/tool (observed, not proven)"]);
   });
 
   test("an observed plan with no destructive actions omits the caveat", async () => {
-    const target = {
-      ...record(),
-      owned: [{ path: "/h/bin/tool", kind: "file" as const, installedHash: h("b") }],
+    const { home, file, approved } = await approvedFile("installed", "changed");
+    const plan = await home.plan(approved);
+
+    expect(formatUninstallPlan(plan, "dry-run")).toEqual([`conflict ${file} (modified)`]);
+  });
+
+  test("a detected action from an older plan still renders as not restored", () => {
+    const plan: UninstallPlan = {
+      recordId: "rec-1",
+      tool: "mytool",
+      actions: [
+        { action: "detected", path: "/h/rc", kind: "mutated" },
+        { action: "detected", path: "/h/gone", kind: "deleted" },
+      ],
+      confidence: "observed",
+      requiresSudo: false,
+      incomplete: false,
     };
 
-    const plan = await planFor(target, {
-      "/h/bin/tool": { exists: true, kind: "file", hash: h("changed") },
-    });
-
-    expect(plan.actions.map((action) => action.action)).toEqual(["conflict"]);
-    expect(formatUninstallPlan(plan, "dry-run")).toEqual(["conflict /h/bin/tool (modified)"]);
+    expect(formatUninstallPlan(plan, "apply")).toEqual([
+      "detected /h/rc changed during install (not restored; no before-image was captured)",
+      "detected /h/gone was removed during install (not restored; no before-image was captured)",
+    ]);
   });
 });
 
@@ -777,58 +645,6 @@ describe("unclaimSharedPath", () => {
     if (!result.ok) return;
     expect(result.record.owned).toEqual([]);
   });
-
-  test("after the claim is dropped, the same planner removes or detects without force (D4)", async () => {
-    const { target, other } = twoOwners();
-    const state = { [sharedFile]: { exists: true, kind: "file" as const, hash: h("b") } };
-
-    const blocked = await planFor(target, state, { otherRecords: [target, other] });
-    expect(blocked.actions).toEqual([{ action: "conflict", path: sharedFile, reason: "shared-owner" }]);
-    expect(blocked.incomplete).toBe(true);
-
-    const resolved = unclaimSharedPath(target, sharedFile, [target, other]);
-    if (!resolved.ok) throw new Error("expected the shared claim to be resolved");
-
-    // The record that gave up the claim has nothing to remove for this path.
-    const resigned = await planFor(resolved.record, state, { otherRecords: [resolved.record, other] });
-    expect(resigned.actions).toEqual([]);
-    expect(resigned.incomplete).toBe(false);
-
-    // The remaining owner plans an ordinary removal, with no forced fingerprint bypass.
-    const owner = await planFor(other, state, { otherRecords: [resolved.record, other] });
-    expect(owner.actions).toEqual([
-      {
-        action: "remove",
-        path: sharedFile,
-        kind: "file",
-        plannedState: { exists: true, kind: "file", hash: h("b") },
-      },
-    ]);
-    expect(owner.incomplete).toBe(false);
-  });
-
-  test("a shared detect-only mutation becomes the existing non-blocking detected action", async () => {
-    const target = { ...record(), caseSensitive: true, owned: [], mutated: [{ path: "/h/rc", installedHash: h("b") }] };
-    const other = {
-      ...record(),
-      id: "rec-2",
-      name: "other",
-      caseSensitive: true,
-      owned: [],
-      mutated: [{ path: "/h/rc", installedHash: h("b") }],
-    };
-    const state = { "/h/rc": { exists: true, kind: "file" as const, hash: h("b") } };
-
-    const blocked = await planFor(target, state, { otherRecords: [target, other] });
-    expect(blocked.actions).toEqual([{ action: "conflict", path: "/h/rc", reason: "shared-owner" }]);
-
-    const resolved = unclaimSharedPath(target, "/h/rc", [target, other]);
-    if (!resolved.ok) throw new Error("expected the shared claim to be resolved");
-    const owner = await planFor(other, state, { otherRecords: [resolved.record, other] });
-
-    expect(owner.actions).toEqual([{ action: "detected", path: "/h/rc", kind: "mutated" }]);
-    expect(owner.incomplete).toBe(false);
-  });
 });
 
 describe("uninstall planner contract", () => {
@@ -889,66 +705,87 @@ describe("uninstall planner contract", () => {
 });
 
 describe("VerifiedUninstallPlanner node and metadata restoration", () => {
-  const base = (): RecordV3 => ({ ...record(), owned: [] });
-
   test("plans recorded symlinks and empty directories only while their names stay absent", async () => {
-    const target = {
-      ...base(),
-      deleted: [
-        { path: "/h/link", kind: "symlink" as const, linkTarget: "../tool" },
-        { path: "/h/dir", kind: "directory" as const, mode: 0o750 },
-        { path: "/h/no-target", kind: "symlink" as const },
-        { path: "/h/no-mode", kind: "directory" as const },
-      ],
-    };
-    const plan = await planFor(target, { "/h/dir": { exists: true, kind: "file", hash: h("c") } });
-    expect(plan.actions).toEqual([
-      { action: "restore", path: "/h/link", kind: "symlink", beforeKind: "symlink", linkTarget: "../tool", plannedState: { exists: false } },
-      { action: "conflict", path: "/h/dir", reason: "diverged" },
-      { action: "detected", path: "/h/no-target", kind: "deleted" },
-      { action: "detected", path: "/h/no-mode", kind: "deleted" },
+    const { home, at, target } = testHome();
+    const approved = await home.approved(
+      target({
+        deleted: [
+          { path: at("link"), kind: "symlink", linkTarget: "../tool" },
+          { path: at("dir"), kind: "directory", mode: 0o750 },
+          { path: at("no-target"), kind: "symlink" },
+          { path: at("no-mode"), kind: "directory" },
+        ],
+      }),
+      [at("link"), "restore"],
+      [at("dir"), "restore"],
+    );
+
+    const plan = await home.plan(approved);
+    expect(plan.actions[0]).toMatchObject({ action: "restore", kind: "symlink", beforeKind: "symlink", linkTarget: "../tool", plannedState: { exists: false } });
+    expect(plan.actions[1]).toMatchObject({ action: "restore", kind: "directory", beforeKind: "directory", mode: 0o750 });
+
+    writeFileSync(at("dir"), "user file");
+    expect(decisions(await home.plan(approved))).toEqual([
+      ["restore", at("link")],
+      ["conflict: diverged", at("dir")],
+      ["conflict: restoration-unavailable", at("no-target")],
+      ["conflict: restoration-unavailable", at("no-mode")],
     ]);
   });
 
   test("requires the recorded installed link text before replacing a retargeted symlink", async () => {
-    const entry = { path: "/h/link", kind: "symlink" as const, linkTarget: "first", installedKind: "symlink" as const, installedLinkTarget: "second" };
-    const target = { ...base(), mutated: [entry] };
-    const matching = await planFor(target, { "/h/link": { exists: true, kind: "symlink", linkTarget: "second" } });
+    const { home, at, target } = testHome();
+    const path = at("link");
+    symlinkSync("second", path);
+    const entry = { path, kind: "symlink" as const, linkTarget: "first", installedKind: "symlink" as const, installedLinkTarget: "second" };
+    const approved = await home.approved(target({ mutated: [entry] }), [path, "restore"]);
+
+    const matching = await home.plan(approved);
     expect(matching.actions[0]).toMatchObject({ action: "restore", beforeKind: "symlink", linkTarget: "first", kind: "symlink" });
-    const changed = await planFor(target, { "/h/link": { exists: true, kind: "symlink", linkTarget: "user" } });
-    expect(changed.actions[0]).toEqual({ action: "conflict", path: "/h/link", reason: "diverged" });
-    const unknown = await planFor({ ...target, mutated: [{ ...entry, installedLinkTarget: undefined }] }, {
-      "/h/link": { exists: true, kind: "symlink", linkTarget: "second" },
-    });
-    expect(unknown.actions[0]).toEqual({ action: "conflict", path: "/h/link", reason: "unverified" });
+    const unknown = await home.plan({ ...approved, mutated: [{ ...entry, installedLinkTarget: undefined }] });
+    expect(unknown.actions[0]).toEqual({ action: "conflict", path, reason: "unverified" });
+
+    rmSync(path);
+    symlinkSync("user", path);
+    const changed = await home.plan(approved);
+    expect(changed.actions[0]).toEqual({ action: "conflict", path, reason: "diverged" });
   });
 
   test("never replaces a directory and restores only its mode in place", async () => {
-    const target = {
-      ...base(),
-      mutated: [
-        { path: "/h/modes", kind: "directory" as const, mode: 0o755, installedKind: "directory" as const },
-        { path: "/h/was-link", kind: "symlink" as const, linkTarget: "x", installedKind: "directory" as const },
-      ],
-    };
-    const plan = await planFor(target, {
-      "/h/modes": { exists: true, kind: "directory" },
-      "/h/was-link": { exists: true, kind: "directory" },
-    });
-    expect(plan.actions).toEqual([
-      { action: "restore", path: "/h/modes", kind: "directory", beforeKind: "mode", mode: 0o755, plannedState: { exists: true, kind: "directory" } },
-      { action: "detected", path: "/h/was-link", kind: "mutated" },
-    ]);
+    const { home, at, target } = testHome();
+    mkdirSync(at("modes"), { mode: 0o700 });
+    mkdirSync(at("was-link"));
+    const approved = await home.approved(
+      target({
+        mutated: [
+          { path: at("modes"), kind: "directory", mode: 0o755, installedKind: "directory" },
+          { path: at("was-link"), kind: "symlink", linkTarget: "x", installedKind: "directory" },
+        ],
+      }),
+      [at("modes"), "restore"],
+    );
+
+    const plan = await home.plan(approved);
+    expect(plan.actions[0]).toMatchObject({ action: "restore", path: at("modes"), kind: "directory", beforeKind: "mode", mode: 0o755 });
+    expect(plan.actions[1]).toEqual({ action: "conflict", path: at("was-link"), reason: "restoration-unavailable" });
   });
 
   test("restores a file mode in place only when both fingerprints prove unchanged content", async () => {
-    const same = { path: "/h/script", beforeHash: h("c"), installedHash: h("c"), mode: 0o644 };
-    const target = { ...base(), mutated: [same, { ...same, path: "/h/edited", installedHash: h("d") }] };
-    const plan = await planFor(target, {
-      "/h/script": { exists: true, kind: "file", hash: h("c") },
-      "/h/edited": { exists: true, kind: "file", hash: h("d") },
-    });
-    expect(plan.actions[0]).toMatchObject({ action: "restore", beforeKind: "mode", mode: 0o644 });
-    expect(plan.actions[1]).toEqual({ action: "detected", path: "/h/edited", kind: "mutated" });
+    const { home, at, target } = testHome();
+    writeFileSync(at("script"), "same");
+    writeFileSync(at("edited"), "edited");
+    const approved = await home.approved(
+      target({
+        mutated: [
+          { path: at("script"), beforeHash: sha256("same"), installedHash: sha256("same"), mode: 0o644 },
+          { path: at("edited"), beforeHash: sha256("same"), installedHash: sha256("edited"), mode: 0o644 },
+        ],
+      }),
+      [at("script"), "restore"],
+    );
+
+    const plan = await home.plan(approved);
+    expect(plan.actions[0]).toMatchObject({ action: "restore", path: at("script"), beforeKind: "mode", mode: 0o644 });
+    expect(plan.actions[1]).toEqual({ action: "conflict", path: at("edited"), reason: "restoration-unavailable" });
   });
 });

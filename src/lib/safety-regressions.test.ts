@@ -1,7 +1,7 @@
 import { FakeFsInspector, MemoryBaseline, captureBaseline } from "./capture/linux/inspect";
-import { applyUninstallPlan as applyPlan, nodeRemovalFileSystem } from "./removal";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { expect, test } from "bun:test";
+import { CleanupHome } from "./fixtures/cleanup";
 import { MacosHeuristicCaptureBackend } from "./capture/macos/backend";
 import type { RecordV3 } from "../types";
 import { VerifiedUninstallPlanner } from "./uninstall-planner";
@@ -11,10 +11,6 @@ import { normalizeJournal } from "./journal/normalize";
 import { reconstruct } from "./capture/linux/reconstruct";
 import { tmpdir } from "node:os";
 
-// Injected-filesystem regressions retain the earlier parent-creation bookkeeping checks;
-// production native identity/race coverage lives in native-action.test.ts.
-const applyUninstallPlan = (plan: Parameters<typeof applyPlan>[0], options: Parameters<typeof applyPlan>[1]) =>
-  applyPlan(plan, { ...options, fs: nodeRemovalFileSystem });
 const hash = (text: string): string => new Bun.CryptoHasher("sha256").update(text).digest("hex");
 function record(path: string): RecordV3 {
   return {
@@ -25,7 +21,11 @@ function record(path: string): RecordV3 {
     installedAt: new Date(0).toISOString(),
     executable: path,
     scriptSha256: hash("script"),
-    capture: { backend: "linux-strace", completeness: "complete", segments: [] },
+    capture: {
+      backend: "linux-strace",
+      completeness: "complete",
+      segments: [{ kind: "install", startedAt: new Date(0).toISOString() }],
+    },
     privilege: "user",
     caseSensitive: true,
     owned: [{ path, kind: "file", installedHash: hash("same bytes") }],
@@ -81,22 +81,25 @@ test("rename preserves the destination before-image instead of owning the destin
 });
 
 test("a parent symlink substitution cannot redirect removal of identical bytes", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tret-parent-safety-"));
+  const home = new CleanupHome();
   try {
-    const parent = join(root, "parent");
-    const sentinel = join(root, "sentinel");
+    const parent = join(home.path, "parent");
+    const sentinel = join(home.path, "sentinel");
+    const path = join(parent, "tool");
     mkdirSync(parent);
     mkdirSync(sentinel);
-    writeFileSync(join(parent, "tool"), "same bytes");
+    writeFileSync(path, "same bytes");
     writeFileSync(join(sentinel, "tool"), "same bytes");
-    const plan = await new VerifiedUninstallPlanner(undefined, undefined, async () => undefined).plan(record(join(parent, "tool")));
-    renameSync(parent, join(root, "original-parent"));
+    const plan = await home.plan(await home.approved(record(path), [path, "remove"]));
+    expect(plan.incomplete).toBe(false);
+    renameSync(parent, join(home.path, "original-parent"));
     symlinkSync(sentinel, parent);
-    const result = await applyUninstallPlan(plan, { storage: { getBlob: async () => undefined } });
-    expect(result.conflicts).toEqual([join(parent, "tool")]);
+    const result = await home.apply(plan);
+    expect(result.failed).toEqual([path]);
     expect(readFileSync(join(sentinel, "tool"), "utf8")).toBe("same bytes");
+    expect(readFileSync(join(home.path, "original-parent/tool"), "utf8")).toBe("same bytes");
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    home.dispose();
   }
 });
 
@@ -113,40 +116,19 @@ test("force never bypasses another record's claim", async () => {
 });
 
 test("an identical-byte replacement is a different object after planning", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tret-object-safety-"));
+  const home = new CleanupHome();
   try {
-    const path = join(root, "tool");
+    const path = join(home.path, "tool");
     writeFileSync(path, "same bytes");
-    const plan = await new VerifiedUninstallPlanner(undefined, undefined, async () => undefined).plan(record(path));
-    writeFileSync(join(root, "replacement"), "same bytes");
-    renameSync(join(root, "replacement"), path);
-    const result = await applyUninstallPlan(plan, { storage: { getBlob: async () => undefined } });
-    expect(result.conflicts).toEqual([path]);
+    const plan = await home.plan(await home.approved(record(path), [path, "remove"]));
+    expect(plan.incomplete).toBe(false);
+    writeFileSync(join(home.path, "replacement"), "same bytes");
+    renameSync(join(home.path, "replacement"), path);
+    const result = await home.apply(plan);
+    expect(result.failed).toEqual([path]);
     expect(readFileSync(path, "utf8")).toBe("same bytes");
   } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("two deleted siblings restore under parents created by the same plan", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tret-restore-siblings-"));
-  try {
-    const paths = [join(root, "a/b/one"), join(root, "a/b/two")];
-    const target = { ...record(paths[0]!), owned: [], deleted: paths.map((path) => ({ path, beforeBlob: hash(path) })) };
-    const plan = await new VerifiedUninstallPlanner(undefined, undefined, async () => undefined).plan(target);
-    const result = await applyUninstallPlan(plan, {
-      storage: {
-        getBlob: async (id) => {
-          const path = paths.find((path) => hash(path) === id);
-          return path === undefined ? undefined : new TextEncoder().encode(path);
-        },
-      },
-    });
-    expect(result.conflicts).toEqual([]);
-    expect(result.restored).toEqual(paths);
-    for (const path of paths) expect(readFileSync(path, "utf8")).toBe(path);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+    home.dispose();
   }
 });
 
@@ -160,31 +142,35 @@ test("a dangling symlink ancestor is unverifiable, not an absent directory", asy
   }
 });
 
-test("restoration still rejects substitution of a parent created by an earlier action", async () => {
-  const root = mkdtempSync(join(tmpdir(), "tret-restore-parent-swap-"));
+test("restoration rejects a parent substituted after an earlier action restored into it", async () => {
+  const home = new CleanupHome();
   try {
-    const first = join(root, "parent/one");
-    const second = join(root, "parent/two");
-    const outside = join(root, "unrelated");
+    const parent = join(home.path, "parent");
+    const first = join(parent, "one");
+    const second = join(parent, "two");
+    const outside = join(home.path, "unrelated");
+    mkdirSync(parent);
     mkdirSync(outside);
-    const target = { ...record(first), owned: [], deleted: [first, second].map((path) => ({ path, beforeBlob: hash(path) })) };
-    const plan = await new VerifiedUninstallPlanner(undefined, undefined, async () => undefined).plan(target);
-    const result = await applyUninstallPlan(plan, {
-      storage: {
-        getBlob: async (id) => {
-          if (id === hash(second)) {
-            renameSync(join(root, "parent"), join(root, "original"));
-            symlinkSync(outside, join(root, "parent"));
-          }
-          return new TextEncoder().encode("before");
-        },
-      },
+    const blobs = [await home.blob("first before"), await home.blob("second before")];
+    const target = {
+      ...record(first),
+      owned: [],
+      deleted: [first, second].map((path, index) => ({ path, beforeBlob: blobs[index]! })),
+    };
+    const plan = await home.plan(await home.approved(target, [first, "restore"], [second, "restore"]));
+    expect(plan.incomplete).toBe(false);
+    const result = await home.apply(plan, async (id) => {
+      if (id === blobs[1]) {
+        renameSync(parent, join(home.path, "original"));
+        symlinkSync(outside, parent);
+      }
+      return home.storage.getBlob(id);
     });
     expect(result.restored).toEqual([first]);
-    expect(result.conflicts).toEqual([second]);
+    expect(result.failed).toEqual([second]);
     expect(existsSync(join(outside, "two"))).toBe(false);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    home.dispose();
   }
 });
 
