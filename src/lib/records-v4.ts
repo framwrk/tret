@@ -40,6 +40,14 @@ export function candidateEffects(record: RecordV3): Array<{
   return [...new Map(candidates.map((candidate) => [candidate.id, candidate])).values()];
 }
 
+/** A record's content without its revision and cleanup decisions, for "was this already written?" checks. */
+export function recordPayload(record: RecordV3): string {
+  const copy = { ...record };
+  delete copy.revision;
+  delete copy.evidence;
+  return JSON.stringify(copy);
+}
+
 /** No legacy optional field can import authority or a fabricated revision into the new format. */
 export function observedRecord(
   record: RecordV3,
