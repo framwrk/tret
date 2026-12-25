@@ -35,7 +35,6 @@ import { normalizeJournal } from "../lib/journal/normalize";
 import { pickExecutable } from "../lib/executable";
 import { prepareCapture } from "../lib/capture/preflight";
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
 import { runLogPhase } from "../lib/runlog";
 import { runStoreOperation } from "../lib/command-operation";
 import { snapshot } from "../lib/snapshot";
@@ -78,97 +77,6 @@ export type InstallOptions = {
    */
   commandName?: string;
 };
-
-/**
- * Splits the capture-scope flags out of the `install` arguments. `--observe <path>` adds an absolute
- * path to this install's observation roots and `--observe-exclude <path>` drops one of the platform's
- * default roots, so a user can account for an installer that writes outside the defaults without
- * widening every capture. The value is resolved lexically to a canonical path, so a trailing slash
- * (shell completion) cannot leave the root itself uncovered. Returns the misuse message instead of
- * throwing; `index.ts` prints it in the usual Error shape.
- */
-export function parseObserveFlags(
-  args: string[],
-): { scope: { include: AbsolutePath[]; exclude: AbsolutePath[] }; rest: string[] } | { error: string } {
-  const include: AbsolutePath[] = [];
-  const exclude: AbsolutePath[] = [];
-  const rest: string[] = [];
-
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
-    if (arg !== "--observe" && arg !== "--observe-exclude") {
-      rest.push(arg);
-      continue;
-    }
-    const value = args[index + 1];
-    if (value === undefined) return { error: `${arg} requires an absolute path` };
-    if (!value.startsWith("/")) return { error: `${arg} requires an absolute path: ${value}` };
-    (arg === "--observe" ? include : exclude).push(resolve(value));
-    index++;
-  }
-
-  return { scope: { include, exclude }, rest };
-}
-
-/**
- * Pulls the Tret-only `--name <value>` flag out of the pre-`--` arguments. The value is the record's
- * display name; the remaining arguments are still joined into the URL string for `extractUrl`.
- * Returns the misuse message instead of throwing, matching `parseObserveFlags`.
- */
-export function extractNameFlag(args: string[]): { name: string | undefined; rest: string[] } | { error: string } {
-  const rest: string[] = [];
-  let name: string | undefined;
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
-    if (arg !== "--name") {
-      rest.push(arg);
-      continue;
-    }
-    const value = args[index + 1];
-    if (value === undefined || value.startsWith("--") || value.trim().length === 0) {
-      return { error: "--name requires a display name" };
-    }
-    name = value;
-    index++;
-  }
-  return { name, rest };
-}
-
-/**
- * Removes the Tret-only `--backup-size <bytes>` flag from the pre-`--` install arguments and
- * validates the value as a positive, safe integer number of bytes. It is the per-file limit for
- * the before-images this install captures: a file larger than the limit is still recorded as a
- * mutation or deletion, it just is not claimed restorable. A missing, non-numeric, zero, or
- * negative size is a usage error, so the message is returned instead of thrown and the CLI uses
- * its standard failure path.
- */
-export function extractBackupSizeFlag(
-  args: string[],
-): { sizeLimitBytes: number | undefined; rest: string[] } | { error: string } {
-  const rest: string[] = [];
-  let sizeLimitBytes: number | undefined;
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
-    if (arg !== "--backup-size") {
-      rest.push(arg);
-      continue;
-    }
-    if (sizeLimitBytes !== undefined) return { error: "--backup-size may only be provided once" };
-    const value = args[index + 1];
-    if (value === undefined) return { error: "--backup-size requires a positive integer number of bytes" };
-    // Only plain digits count: "1.5", "1e6", "-1", and "0x10" are not byte counts.
-    if (!/^\d+$/.test(value)) {
-      return { error: `--backup-size requires a positive integer number of bytes: ${value}` };
-    }
-    const parsed = Number(value);
-    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-      return { error: `--backup-size requires a positive integer number of bytes: ${value}` };
-    }
-    sizeLimitBytes = parsed;
-    index++;
-  }
-  return { sizeLimitBytes, rest };
-}
 
 export async function install(
   url?: string,
