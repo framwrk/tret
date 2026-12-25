@@ -273,6 +273,66 @@ test("replacement persists its application plan before the first per-action chec
   }
 });
 
+/** Runs the CLI with a preload that acts once, right after the plan is durable and before its first native action. */
+async function runWithInjection(home: string, args: string[], statements: string) {
+  const preload = join(home, "inject-before-apply.ts");
+  writeFileSync(
+    preload,
+    `
+    import { OperationLog } from ${JSON.stringify(join(import.meta.dir, "../lib/operation-log.ts"))};
+    import { renameSync, writeFileSync } from "node:fs";
+    const checkpoint = OperationLog.prototype.checkpoint;
+    let injected = false;
+    OperationLog.prototype.checkpoint = function(operation, change) {
+      const next = checkpoint.call(this, operation, change);
+      if (!injected && change.application && change.stage === undefined && change.application.native === undefined) {
+        injected = true;
+        ${statements}
+      }
+      return next;
+    };
+  `,
+  );
+  const child = Bun.spawn([process.execPath, "--preload", preload, cli, "--json", ...withWeakerCaptureConsent(args)], {
+    env: { ...process.env, HOME: home },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  return { code, stdout, stderr };
+}
+
+const swapFile = (file: string) =>
+  `writeFileSync(${JSON.stringify(file + ".new")}, "later user work"); renameSync(${JSON.stringify(file + ".new")}, ${JSON.stringify(file)});`;
+
+test("uninstall points to recovery, not a retry, when a concurrent replacement leaves a retained cursor", async () => {
+  const { home, file, record, storage } = fixture();
+  await storage.saveRecord(record);
+  expect((await run(home, ["approve", "fixture", file, "--remove", "--yes"])).code).toBe(0);
+
+  const result = await runWithInjection(home, ["uninstall", "fixture", "--yes"], swapFile(file));
+  expect(result.code).toBe(1);
+  const receipt = storage.operations.list()[0]!;
+  expect(receipt.stage).toBe("partial");
+  expect(receipt.application?.native?.[0]?.step).toBe("retained");
+  const { error } = JSON.parse(result.stdout);
+  expect(error.code).toBe("uninstall-incomplete");
+  expect(error.message).toContain(`tret recover ${receipt.id} --discard --yes`);
+  expect(error.message).not.toContain("retry");
+  expect(readFileSync(file, "utf8")).toBe("later user work");
+
+  // The advice is the step that unblocks the store: a retry alone is refused until the discard.
+  expect(JSON.parse((await run(home, ["uninstall", "fixture", "--yes"])).stdout).error.code).toBe("operation-recovery-required");
+  expect((await run(home, ["recover", receipt.id, "--discard", "--yes"])).code).toBe(0);
+  expect(JSON.parse((await run(home, ["uninstall", "fixture", "--yes"])).stdout).error.code).toBe("uninstall-preflight");
+  expect(readFileSync(file, "utf8")).toBe("later user work");
+});
+
 test("JSON replacement reports an incomplete apply and preserves a concurrent target replacement", async () => {
   const { home, file, record, storage } = fixture();
   const server = Bun.serve({
@@ -284,40 +344,40 @@ test("JSON replacement reports an incomplete apply and preserves a concurrent ta
   try {
     await storage.saveRecord({ ...record, url: `http://127.0.0.1:${server.port}/install.sh` });
     expect((await run(home, ["approve", "fixture", file, "--remove", "--yes"])).code).toBe(0);
-    const preload = join(home, "replace-before-apply.ts");
-    writeFileSync(
-      preload,
-      `
-      import { OperationLog } from ${JSON.stringify(join(import.meta.dir, "../lib/operation-log.ts"))};
-      import { renameSync, writeFileSync } from "node:fs";
-      const checkpoint = OperationLog.prototype.checkpoint;
-      let substituted = false;
-      OperationLog.prototype.checkpoint = function(operation, change) {
-        const next = checkpoint.call(this, operation, change);
-        if (!substituted && change.application && change.stage === undefined && change.application.native === undefined) {
-          substituted = true;
-          writeFileSync(${JSON.stringify(file + ".new")}, "later user work");
-          renameSync(${JSON.stringify(file + ".new")}, ${JSON.stringify(file)});
-        }
-        return next;
-      };
-    `,
-    );
-    const child = Bun.spawn([process.execPath, "--preload", preload, cli, "--json", "update", "fixture", "--yes", "--allow-weaker-capture"], {
-      env: { ...process.env, HOME: home },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [code, stdout] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
+    const { code, stdout } = await runWithInjection(home, ["update", "fixture", "--yes"], swapFile(file));
     expect(code).toBe(1);
     expect(JSON.parse(stdout)).toMatchObject({ ok: false, error: { code: "install-previous-incomplete" } });
+    const receipt = storage.operations.list()[0]!;
+    expect(receipt).toMatchObject({ kind: "replace", stage: "partial", application: { outcomes: [{ path: file, outcome: "failed" }] } });
+    expect(JSON.parse(stdout).error.message).toContain(`tret recover ${receipt.id} --discard --yes`);
     expect(readFileSync(file, "utf8")).toBe("later user work");
     expect((await storage.loadRecords())[0]?.owned[0]?.path).toBe(file);
+    expect(existsSync(join(home, "replacement-ran"))).toBe(false);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("a replacement killed during apply keeps a resumable receipt", async () => {
+  const { home, file, record, storage } = fixture();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      new Response('#!/bin/sh\nprintf ran > "$HOME/replacement-ran"\n', { headers: { "content-type": "text/plain" } }),
+  });
+  try {
+    await storage.saveRecord({ ...record, url: `http://127.0.0.1:${server.port}/install.sh` });
+    expect((await run(home, ["approve", "fixture", file, "--remove", "--yes"])).code).toBe(0);
+    const killed = await runWithInjection(home, ["update", "fixture", "--yes"], `process.kill(process.pid, "SIGKILL");`);
+    expect(killed.code).not.toBe(0);
+    expect(killed.stdout).toBe("");
+    const receipt = storage.operations.list()[0]!;
+    expect(receipt.stage).toBe("applying");
+    expect(existsSync(file)).toBe(true);
+    expect((await run(home, ["recover", receipt.id, "--resume", "--yes"])).code).toBe(0);
+    expect(existsSync(file)).toBe(false);
+    expect(storage.operations.list()[0]?.stage).toBe("partial");
     expect(existsSync(join(home, "replacement-ran"))).toBe(false);
   } finally {
     await server.stop(true);

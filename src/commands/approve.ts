@@ -1,18 +1,17 @@
 import { type CleanupSnapshot, cleanupSnapshot, protectedCleanupPath } from "../lib/cleanup-authority";
-import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
+import { EXIT_BLOCKED, EXIT_USAGE } from "../constants";
 import { candidateEffects, observedRecord } from "../lib/records-v4";
 import { confirm, log } from "../lib/utilities";
 import { deletedRestoreSource, describeRestoreSource, mutatedRestoreSource, ownerAccessible } from "../lib/restore-source";
 import { emitJson, isJsonMode } from "../lib/json-output";
-import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
-import { FileStorage } from "../lib/store";
+import type { RecordSession } from "../lib/record-session";
 import type { RecordV3 } from "../types";
 import { fail } from "../lib/failure";
 import { otherClaims } from "../lib/claims";
 import { recordTarget } from "../lib/record-target";
 import { resolve } from "node:path";
-import { runStoreOperation } from "../lib/command-operation";
 import { summarizeKinds } from "../lib/owned-tree";
+import { withRecord } from "../lib/record-session";
 
 /** One explicit action on one current object; execution consent never supplies this decision. */
 export async function approve(
@@ -29,18 +28,16 @@ export async function approve(
       "pass --yes to approve this exact cleanup action without an interactive confirmation",
       EXIT_BLOCKED,
     );
-  const storage = new FileStorage();
-  if (!storage.inOperation) return runStoreOperation(storage, () => approve(selector, rawPath, action, yes));
-  const records = await storage.loadRecords();
-  const selection = selectRecord(records, selector);
-  if (!selection.ok) {
-    if (selection.reason === "ambiguous") {
-      for (const candidate of formatSelectionCandidates(selection)) log(`\t${candidate}`);
-      fail("approve-ambiguous", selection.message, EXIT_AMBIGUOUS);
-    }
-    fail("approve-not-found", selection.message, EXIT_NOT_FOUND);
-  }
-  let record = selection.record;
+  return withRecord("approve", selector, (session) => approveRecord(session, rawPath, action, yes));
+}
+
+async function approveRecord(
+  { storage, records, record: selectedRecord }: RecordSession,
+  rawPath: string,
+  action: "remove" | "restore" | "revoke",
+  yes: boolean,
+): Promise<void> {
+  let record = selectedRecord;
   const path = resolve(rawPath);
   const candidates = candidateEffects(record).filter(
     (candidate) =>

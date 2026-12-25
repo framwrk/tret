@@ -6,17 +6,17 @@
 // and a failed update leaves the previous record in place so `uninstall` can still clean it up. Both
 // paths emit one JSON document in JSON mode and keep stdout free of human text.
 
-import { EXIT_AMBIGUOUS, EXIT_NOT_FOUND, EXIT_USAGE, UPDATE_SCRIPT_URL } from "../constants";
+import { EXIT_USAGE, UPDATE_SCRIPT_URL } from "../constants";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { fetchScript, log } from "../lib/utilities";
-import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
 import { FileStorage } from "../lib/store";
-import type { RecordV3 } from "../types";
+import type { RecordSession } from "../lib/record-session";
 import { clearUpdateCheck } from "../lib/updatecheck";
 import { fail } from "../lib/failure";
 import { install } from "./install";
 import { runInstaller } from "../lib/installer";
 import { runStoreOperation } from "../lib/command-operation";
+import { withRecord } from "../lib/record-session";
 
 /**
  * The command entry. A bare `tret update` updates Tret itself; a selector updates one tracked tool
@@ -65,25 +65,10 @@ export async function updateTret(): Promise<void> {
  * the working install untouched; a failure during removal keeps a reduced record to retry.
  */
 export async function updateTrackedTool(selector: string, yes: boolean, allowWeakerCapture = false): Promise<void> {
-  const storage = new FileStorage();
-  if (!storage.inOperation) return runStoreOperation(storage, () => updateTrackedTool(selector, yes, allowWeakerCapture));
-  let records: RecordV3[];
-  try {
-    records = await storage.loadRecords();
-  } catch (error) {
-    fail("update-records", `could not read the install records: ${message(error)}`);
-  }
+  return withRecord("update", selector, (session) => updateRecord(session, yes, allowWeakerCapture));
+}
 
-  const selection = selectRecord(records, selector);
-  if (!selection.ok) {
-    if (selection.reason === "ambiguous") {
-      for (const candidate of formatSelectionCandidates(selection)) log(`\t${candidate}`);
-      fail("update-ambiguous", selection.message, EXIT_AMBIGUOUS);
-    }
-    fail("update-not-found", selection.message, EXIT_NOT_FOUND);
-  }
-
-  const record = selection.record;
+async function updateRecord({ record }: RecordSession, yes: boolean, allowWeakerCapture: boolean): Promise<void> {
   if (record.url === "") {
     fail(
       "update-url",
@@ -105,8 +90,4 @@ export async function updateTrackedTool(selector: string, yes: boolean, allowWea
     backups: record.captureSettings?.backups,
     observe: record.captureSettings?.observe,
   });
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

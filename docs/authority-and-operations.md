@@ -102,6 +102,14 @@ was verified complete. Use `--approved-only` to explicitly select approved
 actions. Its receipt names retained paths and unknown coverage, and makes no
 claim about machine-wide or historical reversal.
 
+Uninstall and the cleanup before a replacement settle a change during apply the
+same way: the receipt closes as partial, paths that were not cleaned stay tracked,
+and no replacement installer runs. The error names a step that matches the retained
+state. A retained native cursor blocks the store, so it points to
+`tret recover <id>` and an explicit discard after manual reconciliation. A retry is
+suggested only when a fresh preflight passes. A process killed during apply leaves
+an `applying` receipt instead, which `recover <id> --resume` can finish.
+
 Default uninstall retains candidates first observed while tracing the running
 tool and reports their exact paths. The record stays available for a later
 explicit `--approved-only` cleanup if the user approves those individual actions.
