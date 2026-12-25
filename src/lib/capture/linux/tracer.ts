@@ -1,10 +1,10 @@
 import { ChildLaunch, capTracerAudit } from "./child-launch";
+import { PROBED_SYSCALLS, StraceStreamParser, straceTraceSet } from "./strace";
 import type { TracerRecord, TracerResult } from "./raw";
 import { mkdtemp, open, realpath, rm, stat } from "node:fs/promises";
 import type { AbsolutePath } from "../../../types";
 import { CaptureBudget } from "../budget";
 import type { CaptureCommand } from "../backend";
-import { StraceStreamParser } from "./strace";
 import { constants } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -56,110 +56,14 @@ export type LinuxTracerFactory = (options: TracerAttachOptions) => Promise<Linux
 // --- strace (unprivileged ptrace) -----------------------------------------------------------------
 
 /**
- * Syscalls the strace tracer requests. The journal-relevant set is traced for attribution; the
- * "unsupported" set is traced so content/metadata changes the journal cannot represent are
- * reported instead of silently missed. `mmap` is filtered in the parser to shared writable
- * file-backed mappings only, so ordinary allocations do not flood the trace.
- *
- * Only genuine syscall names belong here: `strace` rejects the whole `-e trace=` set when any name
- * is unknown (a libc wrapper such as `mkfifo` is not one — FIFO creation arrives as `mknodat`).
- * `linux.smoke.test.ts` exercises this list against a real strace so an invalid name cannot ship.
- * Names in {@link OPTIONAL_STRACE_SYSCALLS} are newer than some supported strace releases; the
- * default tracer probes them and omits any the installed strace does not recognize.
- */
-export const STRACE_TRACE_SET = [
-  "chdir", "fchdir", "fork", "vfork", "clone", "clone3", "execve", "execveat", "fcntl",
-  "open",
-  "openat",
-  "openat2",
-  "creat",
-  "write",
-  "pwrite64",
-  "writev",
-  "pwritev",
-  "pwritev2",
-  "truncate",
-  "ftruncate",
-  "rename",
-  "renameat",
-  "renameat2",
-  "unlink",
-  "unlinkat",
-  "chmod",
-  "fchmod",
-  "fchmodat",
-  "fchmodat2",
-  "symlink",
-  "symlinkat",
-  "mkdir",
-  "mkdirat",
-  "rmdir",
-  "close",
-  "close_range",
-  "dup",
-  "dup2",
-  "dup3",
-  "mmap",
-  "sendfile",
-  "copy_file_range",
-  "splice",
-  "msync",
-  "io_uring_setup",
-  "io_uring_enter",
-  "fallocate",
-  "chown",
-  "lchown",
-  "fchown",
-  "fchownat",
-  "setxattr",
-  "lsetxattr",
-  "fsetxattr",
-  "removexattr",
-  "lremovexattr",
-  "fremovexattr",
-  "utimensat",
-  "setuid",
-  "setgid",
-  "setreuid",
-  "setregid",
-  "setresuid",
-  "setresgid",
-  "setfsuid",
-  "setfsgid",
-  "setgroups",
-  "unshare",
-  "setns",
-  "chroot",
-  "pivot_root",
-  "mount",
-  "umount2",
-  "mknod",
-  "mknodat",
-  "link",
-  "linkat",
-].join(",");
-
-/**
- * Trace-set names an older strace rejects (which aborts the whole `-e trace=` set): `fchmodat2`
- * arrived in strace 6.5 (Linux 6.6), while Debian 12 ships strace 6.1 and Ubuntu 22.04 ships 5.16.
- */
-export const OPTIONAL_STRACE_SYSCALLS = ["fchmodat2"] as const;
-
-/** The trace set without names the installed strace does not recognize. */
-export function straceTraceSet(omitted: readonly string[] = []): string {
-  if (omitted.length === 0) return STRACE_TRACE_SET;
-  return STRACE_TRACE_SET.split(",").filter((name) => !omitted.includes(name)).join(",");
-}
-
-/**
- * Returns the {@link OPTIONAL_STRACE_SYSCALLS} the strace at `stracePath` rejects as unknown.
+ * Returns the {@link PROBED_SYSCALLS} the strace at `stracePath` rejects as unknown.
  * `-V` exits after option parsing, so this validates the name without tracing anything. Only an
  * explicit "invalid system call" rejection omits a name; any other failure is left for the real
  * attach to report.
  */
 export function unrecognizedStraceSyscalls(stracePath: string): string[] {
   const unrecognized: string[] = [];
-  for (const name of OPTIONAL_STRACE_SYSCALLS) {
+  for (const name of PROBED_SYSCALLS) {
     let probe;
     try {
       probe = Bun.spawnSync([stracePath, "-e", `trace=${name}`, "-V"], { stdin: "ignore", stdout: "ignore", stderr: "pipe", timeout: 5000 });
