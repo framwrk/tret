@@ -12,19 +12,22 @@ import { operationMatches } from "../lib/operation-log";
 import { runLogPhase } from "../lib/runlog";
 import { withRecord } from "../lib/record-session";
 
+/** How to run one uninstall. Every choice is named and required, so none can be swapped or left out. */
+export type UninstallOptions = { dryRun: boolean; yes: boolean; force: boolean; approvedOnly: boolean; all: boolean };
+
 /**
  * Removes a tool by planning an evidence-based uninstall, printing exactly what it will do, then
  * applying that same plan. Dry-run prints the identical plan without touching disk. A partial run
  * keeps a reduced record so a retry only sees the paths that survived. Root-owned entries are never
  * escalated for: the plan reports that sudo is required (D8).
  */
-export async function uninstall(name: string | undefined, dryRun: boolean, yes: boolean, force = false, approvedOnly = false, all = false): Promise<void> {
+export async function uninstall(name: string | undefined, options: UninstallOptions): Promise<void> {
   if (!name || name.startsWith("--")) {
     fail("uninstall-usage", "uninstall requires a tool name: tret uninstall <name> [--dry-run] [--yes] [--force]", EXIT_USAGE);
   }
 
-  return withRecord("uninstall", name, (session) => uninstallRecord(session, dryRun, yes, force, approvedOnly, all), {
-    readOnly: dryRun,
+  return withRecord("uninstall", name, (session) => uninstallRecord(session, options), {
+    readOnly: options.dryRun,
     unselected: (reason, storage) => {
       if (reason === "ambiguous") return false;
       const receipts = storage.operations.list().filter((operation) => operationMatches(operation, name));
@@ -34,7 +37,8 @@ export async function uninstall(name: string | undefined, dryRun: boolean, yes: 
   });
 }
 
-async function uninstallRecord({ storage, records, record }: RecordSession, dryRun: boolean, yes: boolean, force: boolean, approvedOnly: boolean, all: boolean): Promise<void> {
+async function uninstallRecord({ storage, records, record }: RecordSession, options: UninstallOptions): Promise<void> {
+  const { dryRun, yes, force, approvedOnly, all } = options;
   // The selector may be a record id; user-facing text, JSON `tool`, and PATH-line matching all use
   // the record's display name, while the id stays alongside it in JSON.
   const name = record.name;

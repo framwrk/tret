@@ -201,3 +201,48 @@ test("default uninstall keeps approved trace candidates and reports their exact 
   expect((await run(["uninstall", "tool", "--approved-only", "--yes"])).code).toBe(0);
   expect(existsSync(document)).toBe(false);
 });
+
+test.each(["normal", "recovered"])("%s trace never adds a path inside another record's managed root", async (phase) => {
+  const home = mkdtempSync(join(tmpdir(), "tret-trace-managed-"));
+  homes.push(home);
+  const root = join(home, "other-root");
+  const claimed = join(root, "releases", "1", "file");
+  const fresh = join(home, "fresh");
+  mkdirSync(join(root, "releases", "1"), { recursive: true });
+  const storage = new FileStorage({ homeDir: home });
+  const fixture = (id: string, overrides: Partial<RecordV3> = {}): RecordV3 => ({
+    id, name: id, source: "install", url: "https://example.com/install.sh", installedAt: "2026-12-01",
+    executable: join(home, `${id}-tool`), scriptSha256: hash("script"), privilege: "user", caseSensitive: true,
+    owned: [], mutated: [], deleted: [],
+    capture: { backend: "fixture", completeness: "complete", segments: [{ kind: "install", startedAt: "2026-12-01" }] },
+    ...overrides,
+  });
+  const prior = await storage.saveRecord(fixture("a"));
+  await storage.saveRecord(fixture("b", { managedInstall: { kind: "pi", layout: "releases-v1", root } }));
+  const backend = new FakeCaptureBackend();
+  for (const path of [claimed, fresh])
+    backend.push({ type: "create", path, after: { kind: "file", hash: hash("runtime"), size: 7 } });
+  const update = () => {
+    for (const path of [claimed, fresh]) writeFileSync(path, "runtime");
+  };
+  if (phase === "normal")
+    await trace("a", true, { storage, backend, roots: [home], run: async () => { update(); return 0; } });
+  else {
+    update();
+    await storage.withOperation(async () => {
+      let op = storage.operations.begin("trace", [prior]);
+      op = storage.operations.checkpoint(op, {
+        stage: "running", checkpoint: prior, execution: { recordId: prior.id, roots: [home], executable: prior.executable },
+      });
+      const session = await backend.start({ pid: process.pid, privilege: "user", roots: [home] });
+      storage.operations.checkpoint(op, { stage: "captured", capture: await session.stop() });
+    });
+    await resumeOperation(storage, storage.operations.list().find((op) => op.kind === "trace")!.id);
+  }
+  const saved = (await storage.loadRecords()).find((entry) => entry.id === "a")!;
+  expect(saved.owned.map((entry) => entry.path)).toEqual([fresh]);
+  expect(saved.capture.segments.at(-1)!.observations!.entries.map((entry) => [entry.path, entry.disposition])).toEqual([
+    [fresh, "new-candidate"],
+    [claimed, "claimed-by-other"],
+  ]);
+});

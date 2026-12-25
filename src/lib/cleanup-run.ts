@@ -6,8 +6,8 @@ import type { RecordV3 } from "../types";
 import type { UninstallPlan } from "./uninstall-planner";
 import { applyNativeAction } from "./native-action";
 import { buildCleanupPlan } from "./cleanup-plan";
-import { cleanupClaimChecker } from "./delegated-removal";
 import { nativeRestoreSource } from "./restore-source";
+import { otherClaims } from "./claims";
 import { recordPayload } from "./records-v4";
 
 // One cleanup run: an approved plan goes in, target files change, and the receipt and the active
@@ -119,8 +119,8 @@ export async function resumeCleanup(storage: FileStorage, operation: DurableOper
   if (current && current.revision !== prior.revision && recordPayload(current) !== recordPayload(alreadyReduced))
     throw new RecordRevisionError(prior.id);
   const pending = plan.actions.slice(application.nextAction);
-  const shared = cleanupClaimChecker(records, prior, storage.homeDir);
-  if (pending.some((action) => shared(action.path)))
+  const shared = otherClaims(records, prior, storage.homeDir);
+  if (pending.some((action) => shared.has(action.path)))
     throw new Error("recovery scope overlaps another record's current claim");
   if (!current && pending.some((action) => action.action === "remove" || action.action === "restore"))
     throw new RecordRevisionError(prior.id);

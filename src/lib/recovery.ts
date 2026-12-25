@@ -1,10 +1,10 @@
 import { FileStorage, RecordRevisionError } from "./store";
-import { claimedByOthers, sharedClaim } from "./uninstall-planner";
 import { recordPayload as payload, withTracedEvidence } from "./records-v4";
 import type { DurableOperation } from "./operation-log";
 import type { RecordV3 } from "../types";
 import { normalizationDetails } from "./capture/diagnostics";
 import { normalizeJournal } from "./journal/normalize";
+import { otherClaims } from "./claims";
 import { resumeCleanup } from "./cleanup-run";
 import { traceObservations } from "./capture/trace-observations";
 
@@ -61,8 +61,9 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
           backups: checkpoint.captureSettings?.backups ?? { enabled: false, sizeLimitBytes: 1024 * 1024 },
           availableBeforeImages: new Set(operation.pins),
         });
-        const observations = operation.kind === "trace" ? traceObservations(
-          operation.priorRecords.find(record => record.id === checkpoint.id) ?? checkpoint, effects, records,
+        const claims = operation.kind === "trace" ? otherClaims(records, checkpoint, storage.homeDir) : undefined;
+        const observations = claims ? traceObservations(
+          operation.priorRecords.find(record => record.id === checkpoint.id) ?? checkpoint, effects, claims,
         ) : undefined;
         normalizedCapture = { ...operation.capture, ...(observations ? { observations } : {}), ...normalizationDetails(effects) };
         const segments = pendingTrace
@@ -78,9 +79,8 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
             ]
           : checkpoint.capture.segments;
         const tracked = new Set([...checkpoint.owned, ...checkpoint.mutated, ...checkpoint.deleted].map((entry) => entry.path));
-        const claims = operation.kind === "trace" ? claimedByOthers(records, checkpoint.id) : undefined;
         const canMerge = (entry: { path: string }) =>
-          !tracked.has(entry.path) && (!claims || !sharedClaim(claims, entry.path, checkpoint.caseSensitive));
+          !tracked.has(entry.path) && !claims?.has(entry.path);
         available = {
           ...checkpoint,
           owned: [...checkpoint.owned, ...effects.owned.filter(canMerge)],

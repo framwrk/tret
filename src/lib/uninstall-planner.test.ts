@@ -1,10 +1,11 @@
 import type { UninstallAction, UninstallPlan, UninstallPlanner, UninstallVerification } from "./uninstall-planner";
-import { VerifiedUninstallPlanner, formatUninstallPlan, inspectPath, unclaimSharedPath } from "./uninstall-planner";
+import { VerifiedUninstallPlanner, formatUninstallPlan, inspectPath } from "./uninstall-planner";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { RecordV3 } from "../types";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { unclaimSharedPath } from "./claims";
 
 function record(): RecordV3 {
   return {
@@ -670,7 +671,7 @@ describe("unclaimSharedPath", () => {
       ok: true,
       record: { ...target, owned: [] },
       removed: ["owned"],
-      remaining: [{ id: "rec-2", name: "other" }],
+      remaining: [{ record: other, path: sharedFile, reason: "same-path" }],
     });
     // The input record is not mutated; the caller saves the returned record.
     expect(target.owned).toHaveLength(1);
@@ -698,13 +699,13 @@ describe("unclaimSharedPath", () => {
       ok: true,
       record: { ...target, mutated: [], deleted: [{ path: "/h/gone" }] },
       removed: ["mutated"],
-      remaining: [{ id: "rec-2", name: "other" }],
+      remaining: [{ record: other, path: "/h/rc", reason: "same-path" }],
     });
     expect(unclaimSharedPath(target, "/h/gone", [target, other])).toEqual({
       ok: true,
       record: { ...target, mutated: [{ path: "/h/rc", installedHash: h("b") }], deleted: [] },
       removed: ["deleted"],
-      remaining: [{ id: "rec-2", name: "other" }],
+      remaining: [{ record: other, path: "/h/gone", reason: "same-path" }],
     });
     expect(other.mutated).toHaveLength(1);
     expect(other.deleted).toHaveLength(1);
@@ -754,7 +755,7 @@ describe("unclaimSharedPath", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.record.owned).toEqual([]);
-    expect(result.remaining).toEqual([{ id: "rec-2", name: "other" }]);
+    expect(result.remaining).toEqual([{ record: otherInsensitive, path: "/h/bin/tool", reason: "same-path" }]);
   });
 
   test("a case-insensitive record drops a case variant when an exact claimant remains", () => {

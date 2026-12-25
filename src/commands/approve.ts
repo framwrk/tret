@@ -6,8 +6,8 @@ import { deletedRestoreSource, describeRestoreSource, mutatedRestoreSource, owne
 import { emitJson, isJsonMode } from "../lib/json-output";
 import type { RecordSession } from "../lib/record-session";
 import type { RecordV3 } from "../types";
-import { cleanupClaimChecker } from "../lib/delegated-removal";
 import { fail } from "../lib/failure";
+import { otherClaims } from "../lib/claims";
 import { recordTarget } from "../lib/record-target";
 import { resolve } from "node:path";
 import { summarizeKinds } from "../lib/owned-tree";
@@ -97,7 +97,7 @@ async function approveRecord(
       .map((effect) => effectKey(effect.section === "owned", effect.path)),
   );
   const scopedPaths = scopedCandidatePaths(record);
-  const isShared = cleanupClaimChecker(records, record);
+  const isShared = otherClaims(records, record).has;
   const checked = checkCurrent(isShared, scopedPaths, path);
   if (!checked.ok) fail(checked.code, checked.message, EXIT_BLOCKED);
   const current = checked.current;

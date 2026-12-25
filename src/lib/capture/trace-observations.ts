@@ -1,6 +1,6 @@
 import type { OwnedKind, RecordV3 } from "../../types";
-import { claimedByOthers, sharedClaim } from "../uninstall-planner";
 import type { NormalizedEffects } from "./normalize";
+import type { OtherClaims } from "../claims";
 
 /** Window facts for inspection only. These never supply cleanup candidates or blob references. */
 export type TraceObservation = {
@@ -68,15 +68,14 @@ export function validTraceObservations(value: unknown): value is TraceObservatio
 }
 
 /** Preserve trace-window facts separately from the install's earliest evidence and decisions. */
-export function traceObservations(record: RecordV3, effects: NormalizedEffects, records: RecordV3[]): TraceObservations {
+export function traceObservations(record: RecordV3, effects: NormalizedEffects, claims: OtherClaims): TraceObservations {
   const tracked = new Set([...record.owned, ...record.mutated, ...record.deleted].map((entry) => entry.path));
-  const claims = claimedByOthers(records, record.id);
   const entries: TraceObservation[] = [];
   let omitted = 0;
   const push = (change: Omit<TraceObservation, "disposition">) => {
     const disposition = tracked.has(change.path)
       ? "already-tracked"
-      : sharedClaim(claims, change.path, record.caseSensitive)
+      : claims.has(change.path)
         ? "claimed-by-other"
         : "new-candidate";
     if (disposition === "new-candidate") tracked.add(change.path);
