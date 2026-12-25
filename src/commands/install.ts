@@ -1,46 +1,31 @@
-import type { AbsolutePath, CaptureCompleteness, CaptureInfo, CaptureSegment, CaptureSettings, Diff, RecordV3, Snapshot } from "../types";
-import type { BackupPolicy, NormalizedEffects } from "../lib/capture/normalize";
-import { BlobCorruptionError, DEFAULT_BACKUP_POLICY, FileStorage, collectUnreferencedBlobs } from "../lib/store";
-import type { CaptureBudget, CaptureResourceReport } from "../lib/capture/budget";
-import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE, VERSION } from "../constants";
+import type { AbsolutePath, CaptureSettings, RecordV3 } from "../types";
+import { DEFAULT_BACKUP_POLICY, FileStorage, collectUnreferencedBlobs } from "../lib/store";
+import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE } from "../constants";
+import { EffectInventoryError, prepareObservedRun, refusedBeforeExecution } from "../lib/observed-run";
 import { applyUninstallPlan, formatOutcomes, reduceRecordForRetry } from "../lib/removal";
-import { captureBackendFor, heuristicCaptureBackendFor } from "../lib/capture/current";
 import { caseSensitiveForPaths, currentPlatform, installObservationRoots, processPrivilege } from "../lib/platform";
 import { confirm, extractUrl, fetchScript, log, readLine, validateUrl } from "../lib/utilities";
 import { delegatedRemovalBlocks, recordTarget } from "../lib/record-target";
 import { describeManagedInstall, detectManagedInstall, withoutManagedInstallPaths } from "../lib/managed-install";
 import { describeManagedPackage, detectManagedPackage, withoutManagedGlobalPaths } from "../lib/package-manager";
 import { emitJson, emitJsonError, isJsonMode } from "../lib/json-output";
-import { heuristicFallbackRoots, runCaptureFallback } from "../lib/capture/fallback";
-import { runInstaller, runProgram, withInstaller } from "../lib/installer";
 import type { ApplianceOutcome } from "../lib/removal";
+import type { BackupPolicy } from "../lib/capture/normalize";
 import { BeforeExecutionError } from "../lib/session";
 import type { CaptureBackend } from "../lib/capture/backend";
-import { CaptureBudgetError } from "../lib/capture/budget";
-import { CaptureConsentError } from "../lib/capture/preflight";
-import type { CaptureSession } from "../lib/capture/backend";
 import type { DurableOperation } from "../lib/operation-log";
-import type { Journal } from "../lib/capture/events";
 import type { NativeActionReceipt } from "../lib/native-action";
-import type { SessionCoverage } from "../lib/session";
 import type { UninstallPlan } from "../lib/uninstall-planner";
-import { adoptedEntries } from "../lib/adoption";
 import { buildCleanupPlan } from "../lib/cleanup-plan";
-import { diff } from "../lib/diff";
 import { fail } from "../lib/failure";
-import { formatCoverage } from "../lib/session";
 import { formatUninstallPlan } from "../lib/uninstall-planner";
 import { normalizationDetails } from "../lib/capture/diagnostics";
-import { normalizeJournal } from "../lib/journal/normalize";
 import { pickExecutable } from "../lib/executable";
-import { prepareCapture } from "../lib/capture/preflight";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { runLogPhase } from "../lib/runlog";
 import { runStoreOperation } from "../lib/command-operation";
-import { snapshot } from "../lib/snapshot";
 import { unverifiedShellEdits } from "../lib/shellconfig";
-import { withTracedEvidence } from "../lib/records-v4";
 
 /** Options for `install`; the command line uses the defaults, tests inject capture seams. */
 export type InstallOptions = {
@@ -245,10 +230,9 @@ export async function install(
   // backend's path comparison, so its journal and normalization agree on path identity.
   const roots = options.roots ?? installObservationRoots(platform, options.observe);
   const caseSensitive = caseSensitiveForPaths(platform, roots);
-  const capturePlan = await prepareCapture({
-    primary: options.backend ?? captureBackendFor(platform, caseSensitive),
-    fallback: heuristicCaptureBackendFor(platform, caseSensitive),
-    roots, backups, omittedRoots: options.observe?.exclude, childLaunch: true, enabled: options.capture, allowWeakerCapture: options.allowWeakerCapture,
+  const prepared = await prepareObservedRun({
+    kind: "install", storage, program: { script, args: scriptArgs }, roots, omittedRoots: options.observe?.exclude, caseSensitive, backups,
+    capture: options.capture, allowWeakerCapture: options.allowWeakerCapture, backend: options.backend, now: options.now,
   });
   if (existing && force)
     log("replacement is non-atomic: an unexpected capture failure after approved old cleanup stops execution and retains recovery evidence");
@@ -262,7 +246,6 @@ export async function install(
     capture: { backend: "pending", completeness: "partial", segments: [{ kind: "install", startedAt: new Date(clock()).toISOString(), partialReason: "operation not captured to completion" }] },
     privilege: processPrivilege(), caseSensitive, owned: [], mutated: [], deleted: [],
   };
-  const execution = { recordId, roots: capturePlan.roots, scriptSha256 };
 
   // Show the source and its identity before anything runs (plan 03 item 6). The preview is bounded,
   // so a long installer cannot flood the terminal; the full text stays in the run log.
@@ -287,106 +270,37 @@ export async function install(
 
   // A --force reinstall is an uninstall then install: the old tool and its record go first through
   // the same verified planner an explicit uninstall uses, so no stale owned path survives it.
-  let operation!: DurableOperation;
+  let operation: DurableOperation | undefined;
   if (existing && force) {
     runLogPhase("remove-previous");
     await removePrevious(storage, existing, records, async (plan) => {
       await storage.prepareCurrentFormat();
       operation = storage.operations.begin("replace", [existing]);
       operation = storage.operations.checkpoint(operation, {
-        stage: "applying", checkpoint: provisional, execution,
+        stage: "applying", ...prepared.intent(provisional),
         application: { plan, outcomes: [], nextAction: 0 },
       });
     }, (plan, outcomes, nextAction, native) => {
-      operation = storage.operations.checkpoint(operation, { application: {
-        ...operation.application, plan, outcomes, nextAction,
-        ...(native ? { native: { ...operation.application?.native, [native.index]: native.receipt } } : {}),
+      operation = storage.operations.checkpoint(operation!, { application: {
+        ...operation!.application, plan, outcomes, nextAction,
+        ...(native ? { native: { ...operation!.application?.native, [native.index]: native.receipt } } : {}),
       } });
     });
-  } else {
-    await storage.prepareCurrentFormat();
-    operation = storage.operations.begin("install");
-    operation = storage.operations.checkpoint(operation, { checkpoint: provisional, execution });
   }
 
   // The installer runs inside a bounded capture window. With capture on, the journal is the sole
   // effects source, so no global snapshot runs. `--no-capture` (or a backend that cannot attach)
-  // falls back to the legacy snapshot/diff; its added paths are fingerprinted from disk at record
-  // time, while mutations and deletions stay detect-only without before-images.
+  // falls back to the legacy snapshot/diff, whose mutations and deletions stay detect-only.
   runLogPhase("run-installer");
-  const beforeRun = async (session?: Pick<CaptureSession, "baseline" | "beforeImages">) => {
-    operation = storage.operations.checkpoint(operation, {
-      execution: { ...execution, roots: capturePlan.roots, resources: capturePlan.budget.report() },
-      pins: [...(session?.beforeImages?.keys() ?? [])],
-      ...(session?.baseline ? { baseline: session.baseline } : {}),
-    });
-    const beforeImages = session?.beforeImages;
-    if (beforeImages?.size) {
-      const stored = await storage.putBlobs(function* () {
-        for (const bytes of beforeImages.values()) {
-          capturePlan.budget.check();
-          yield bytes;
-        }
-      }());
-      for (const [index, id] of [...beforeImages.keys()].entries()) {
-        if (stored[index]?.id !== id) throw new Error("capture before-image does not match its content address");
-      }
-    }
-    operation = storage.operations.checkpoint(operation, { stage: "running", unknownSince: new Date().toISOString() });
-  };
-  let window: InstallWindow;
-  // Before-images stream into private blob staging; every one the installer relies on is published
-  // before it runs, so anything still staged afterwards belongs to an abandoned attempt.
-  const staging = backups.enabled ? storage.beforeImageStaging() : undefined;
-  try {
-    window = await observeInstall(script, scriptArgs, options, backups, roots, capturePlan, beforeRun, async (journal, observedAt) => {
-      operation = storage.operations.checkpoint(operation, { stage: "running", checkpointAt: observedAt,
-        capture: { backend: journal.backend, completeness: "partial", events: journal.events, partialReason: journal.partialReason, resources: journal.resources } });
-    }, staging);
-  } catch (error) {
-    if (error instanceof CaptureConsentError || error instanceof CaptureBudgetError || error instanceof BeforeExecutionError) {
-      operation = storage.operations.checkpoint(operation, { stage: "partial", execution: { ...execution, roots: capturePlan.roots, resources: capturePlan.budget.report() }, reason: `installer was not run: ${error.message}` });
-      if (existing && force)
-        fail("install-capture-partial", `previous approved cleanup completed, but replacement execution was refused: ${error.message}; inspect tret recover for retained evidence`, EXIT_ERROR);
-      if (error instanceof BeforeExecutionError) fail("install-before-execution", error.message, EXIT_BLOCKED);
-    }
+  const observed = await prepared.run(provisional, operation).catch((error: unknown) => {
+    if (refusedBeforeExecution(error) && existing && force)
+      fail("install-capture-partial", `previous approved cleanup completed, but replacement execution was refused: ${error.message}; inspect tret recover for retained evidence`, EXIT_ERROR);
+    if (error instanceof BeforeExecutionError) fail("install-before-execution", error.message, EXIT_BLOCKED);
+    if (error instanceof EffectInventoryError) fail("install-capture-partial", error.message, EXIT_ERROR);
     throw error;
-  } finally {
-    if (staging) storage.discardStagedBeforeImages();
-  }
-  const captured = window.journal ? {
-    backend: window.journal.backend, completeness: window.journal.completeness,
-    events: window.journal.events, ...(window.journal.resources ? { resources: window.journal.resources } : {}), ...(window.journal.partialReason ? { partialReason: window.journal.partialReason } : {}),
-  } : { backend: "disabled", completeness: "partial" as const, events: [], resources: window.fallbackResources, ...(window.fallbackReason ? { partialReason: window.fallbackReason } : {}) };
-  const available: RecordV3 = window.fallback ? {
-    ...provisional,
-    owned: window.fallback.added.map((path) => ({ path, kind: "unknown" })),
-    mutated: window.fallback.edited.map((path) => ({ path })),
-    deleted: window.fallback.deleted.map((path) => ({ path })),
-    capture: { ...provisional.capture, backend: "disabled" },
-  } : provisional;
-  operation = storage.operations.checkpoint(operation, { stage: "captured", checkpoint: available, capture: captured, execution: { ...execution, roots: capturePlan.roots, resources: capturePlan.budget.report(), exitCode: window.exitCode } });
-  log(
-    window.coverage
-      ? `observed the install with ${formatCoverage(window.coverage)}`
-      : "capture disabled for this install; no observation window was recorded",
-  );
-
-  if (window.fallbackReason) log(`\t${window.fallbackReason}`);
-  let effects: NormalizedEffects;
-  try { effects = buildEffects(window, caseSensitive, backups, capturePlan.budget); }
-  catch (error) {
-    if (error instanceof CaptureBudgetError) {
-      storage.operations.checkpoint(operation, { stage: "partial", checkpoint: available, execution: { ...execution, roots: capturePlan.roots, resources: capturePlan.budget.report(), exitCode: window.exitCode }, reason: `installer ran; effect inventory is incomplete: ${error.message}` });
-      fail("install-capture-partial", `installer ran, but effect inventory exceeded its budget; retained evidence in tret recover ${operation.id}`, EXIT_ERROR);
-    }
-    throw error;
-  }
-  if (window.fallbackResources) {
-    window.fallbackResources = capturePlan.budget.report();
-    if (capturePlan.budget.losses.size) window.fallbackReason = [...capturePlan.budget.losses].join("; ");
-  }
-  operation = storage.operations.checkpoint(operation, { capture: { ...captured, ...normalizationDetails(effects), resources: capturePlan.budget.report(), ...(window.fallbackReason ? { partialReason: window.fallbackReason } : {}) }, execution: { ...execution, roots: capturePlan.roots, resources: capturePlan.budget.report(), exitCode: window.exitCode } });
+  });
+  const { effects, coverage } = observed;
+  const exitCode = observed.exitCode ?? 1;
 
   // An observed executable mutation can name the tool without adding removal authority.
   // A tracked URL keeps its previous name; selection stays inside the bounded effect inventory.
@@ -398,18 +312,17 @@ export async function install(
   // A no-executable install that changed observed paths still keeps a partial record, so its files
   // are never untracked leftovers; one that changed nothing has nothing to record and fails as before.
   if (missingExecutable && effectCount === 0) {
-    const coverageLoss = window.journal?.partialReason ?? window.fallbackReason;
-    if (coverageLoss) {
-      const reason = `installer ran, but incomplete capture could not establish an executable: ${coverageLoss}`;
-      storage.operations.checkpoint(operation, { stage: "partial", reason });
-      fail("install-capture-partial", `${reason}; inspect retained evidence in tret recover ${operation.id}`, EXIT_ERROR);
+    if (coverage.partialReason) {
+      const reason = `installer ran, but incomplete capture could not establish an executable: ${coverage.partialReason}`;
+      observed.abandon(reason);
+      fail("install-capture-partial", `${reason}; inspect retained evidence in tret recover ${observed.operationId}`, EXIT_ERROR);
     }
-    storage.operations.checkpoint(operation, { stage: "partial", reason: "installer added no executable; captured effects or an unknown interval remain" });
+    observed.abandon("installer added no executable; captured effects or an unknown interval remain");
     fail("install-executable", `install script added no executable command: ${url}`);
   }
 
-  const failureReason = window.captureError !== undefined ? `capture failed after installer execution: ${message(window.captureError)}` : missingExecutable ? "installer added no executable command" : undefined;
-  const failed = window.exitCode !== 0 || missingExecutable || window.captureError !== undefined;
+  const failureReason = observed.captureError !== undefined ? `capture failed after installer execution: ${message(observed.captureError)}` : missingExecutable ? "installer added no executable command" : undefined;
+  const failed = exitCode !== 0 || missingExecutable || observed.captureError !== undefined;
   // A global package-manager install keeps its executable as a bin shim into shared state; record
   // the layout so cleanup reports the unresolved scope instead of touching shared state.
   // The shared tree itself is never owned: npm's prefix `lib` and bun's global root are shared by
@@ -431,10 +344,7 @@ export async function install(
     effects.deleted = withoutManagedInstallPaths(effects.deleted, managedInstall);
   }
 
-  // Store the before-image bytes the window captured, then drop any restore claim storage did not
-  // actually land, so the record never advertises a blob `getBlob` cannot return (D2). Runs after the
-  // shared-state filter so a dropped path's before-image is never stored as an orphan blob.
-  let record: RecordV3 = {
+  const record: RecordV3 = {
     // A tracked-tool update keeps the record's stable id, so a selector a script already holds
     // still resolves after the update; a fresh install gets a new id.
     id: recordId,
@@ -452,10 +362,7 @@ export async function install(
       backups,
       ...(options.observe === undefined ? {} : { observe: options.observe }),
     },
-    capture: buildCapture(window, effects, clock, [
-      ...(options.observe?.exclude ?? []),
-      ...roots.filter((root) => !capturePlan.roots.includes(root)),
-    ]),
+    capture: { backend: coverage.backend, completeness: coverage.completeness, segments: [observed.segment] },
     privilege: processPrivilege(),
     caseSensitive,
     owned: effects.owned,
@@ -464,27 +371,24 @@ export async function install(
     ...(managedBy === undefined ? {} : { managedBy }),
     ...(managedInstall === undefined ? {} : { managedInstall }),
   };
-  if (window.journal) record = withTracedEvidence(record, window.journal, "capture");
-  operation = storage.operations.checkpoint(operation, { checkpoint: record });
-  await storeBeforeImages(effects, window.journal, storage, backups);
   runLogPhase("save-record");
-  await storage.saveRecord(record);
-  storage.operations.checkpoint(operation, { stage: failed ? "partial" : "completed", checkpoint: record,
-    ...(failed ? { reason: failureReason ?? `installer exited with code ${window.exitCode}` } : {}) });
+  await observed.save(record, failed
+    ? { stage: "partial", reason: failureReason ?? `installer exited with code ${exitCode}` }
+    : { stage: "completed" });
 
   // A replacement dropped the previous record's claims, so its before-images may now be
   // unreferenced. Sweep after the new record is durable; the helper never fails this install.
   if (existing !== undefined) await collectUnreferencedBlobs();
 
-  if (window.captureError !== undefined)
-    fail("install-capture-partial", `${failureReason}; retained available evidence in tret recover ${operation.id}`, EXIT_ERROR);
+  if (observed.captureError !== undefined)
+    fail("install-capture-partial", `${failureReason}; retained available evidence in tret recover ${observed.operationId}`, EXIT_ERROR);
   if (failed) {
     // A non-zero exit or missing executable keeps observed changes in a labeled partial record.
     log("Error");
-    if (window.exitCode !== 0) log(`\tinstall script exited with code ${window.exitCode}: ${url}`);
+    if (exitCode !== 0) log(`\tinstall script exited with code ${exitCode}: ${url}`);
     if (missingExecutable) log(`\tinstall script added no executable command: ${url}`);
     log(`\tkept a partial record for ${name}; inspect it with tret inspect ${name}, remove it with tret uninstall ${name}`);
-    emitJsonError("install-partial", failureReason ?? `install script exited with code ${window.exitCode}`);
+    emitJsonError("install-partial", failureReason ?? `install script exited with code ${exitCode}`);
     process.exit(1);
   }
 
@@ -514,7 +418,7 @@ export async function install(
       owned: effects.owned.length,
       mutated: effects.mutated.length,
       deleted: effects.deleted.length,
-      capture: { backend: record.capture.backend, completeness: record.capture.completeness, ...normalizationDetails(effects), roots: capturePlan.roots, resources: capturePlan.budget.report(), ...((window.coverage?.partialReason ?? window.fallbackReason) ? { partialReason: window.coverage?.partialReason ?? window.fallbackReason } : {}) },
+      capture: { backend: coverage.backend, completeness: coverage.completeness, ...normalizationDetails(effects), roots: coverage.roots, resources: observed.resources, ...(coverage.partialReason ? { partialReason: coverage.partialReason } : {}) },
     });
   }
 }
@@ -528,101 +432,6 @@ export function installerPreview(script: string, maxLines = 20): string[] {
   const shown = lines.slice(0, maxLines).map((line) => `\t${line}`);
   if (lines.length > maxLines) shown.push(`\t... ${lines.length - maxLines} more lines`);
   return shown;
-}
-
-/** What one install window produced: the exit code, its capture, and a fallback diff when no journal exists. */
-type InstallWindow = {
-  exitCode: number;
-  captureError?: unknown;
-  coverage?: SessionCoverage;
-  journal?: Journal;
-  /** Legacy snapshot/diff, only present when no capture window produced a journal. */
-  fallback?: Diff;
-  fallbackSnapshot?: Snapshot;
-  fallbackResources?: CaptureResourceReport;
-  fallbackReason?: string;
-  fallbackRoots?: string[];
-};
-
-/**
- * Runs the installer once inside the selected observation scope. A weaker heuristic window or
- * legacy metadata snapshot requires separate consent before external code runs. The installer
- * runs at most once, and a
- * failed capture close is reported as partial coverage by the session rather than re-running the
- * script. Both prepared backends use the record's case behavior for journal normalization.
- */
-async function observeInstall(
-  script: string,
-  scriptArgs: string[],
-  options: InstallOptions,
-  backups: BackupPolicy,
-  roots: AbsolutePath[],
-  capturePlan: Awaited<ReturnType<typeof prepareCapture>>,
-  beforeRun: (session?: Pick<CaptureSession, "baseline" | "beforeImages">) => Promise<void>,
-  onCheckpoint: (journal: Journal, observedAt: string) => Promise<void>,
-  beforeImageStaging?: AbsolutePath,
-): Promise<InstallWindow> {
-  if (!(options.capture ?? true)) {
-    return legacyWindow();
-  }
-
-  const attempt = await withInstaller(script, (program) => runCaptureFallback({
-    primary: capturePlan.backend!,
-    fallback: capturePlan.fallback,
-    pid: process.pid,
-    command: { program, args: scriptArgs },
-    privilege: processPrivilege(),
-    roots: capturePlan.roots,
-    fallbackRoots: heuristicFallbackRoots(roots),
-    beforeFallback: capturePlan.beforeFallback,
-    backups,
-    ...(beforeImageStaging ? { beforeImageStaging } : {}),
-    budget: capturePlan.budget,
-    beforeRun,
-    onCheckpoint,
-    run: (session) => session.runProgram?.() ?? runProgram(program, scriptArgs),
-    onPrimaryFailure: (error) =>
-      log(`capture unavailable (${message(error)}); observing the install with a heuristic window`),
-    onFallbackFailure: (error) =>
-      log(`heuristic capture unavailable (${message(error)}); the install runs without an observation window`),
-  }));
-
-  if (attempt.session === undefined) {
-    // Both backends failed before the installer started, so it has not run yet. Keep the legacy
-    // snapshot/diff path for the install instead of running it unwatched with no observation at all.
-    await capturePlan.beforeLegacy();
-    return legacyWindow();
-  }
-
-  if (attempt.session.error !== undefined) throw attempt.session.error;
-  return {
-    exitCode: attempt.session.value ?? 1,
-    coverage: attempt.session.coverage,
-    journal: attempt.session.journal,
-    ...(attempt.session.captureError === undefined ? {} : { captureError: attempt.session.captureError }),
-  };
-
-  async function legacyWindow(): Promise<InstallWindow> {
-    const budget = capturePlan.budget;
-    budget.beginPhase();
-    const before = snapshot(capturePlan.roots, budget);
-    await beforeRun({ baseline: [...before].map(([path, stamp]) => ({ path, kind: stamp.kind ?? (stamp.isDir ? "directory" : "file"), presence: "present", ...(stamp.mode !== undefined ? { mode: stamp.mode } : {}) })) });
-    budget.check();
-    budget.pause();
-    const exitCode = await runInstaller(script, scriptArgs);
-    try {
-      budget.beginPhase();
-      const after = snapshot(capturePlan.roots, budget);
-      const changes = diff(before, after);
-      for (const reason of [...(before.errors ?? []), ...(after.errors ?? [])]) budget.note(`metadata observation unknown: ${reason}`);
-      budget.pause();
-      return { exitCode, fallback: changes, fallbackSnapshot: after, fallbackResources: budget.report(), fallbackRoots: [...capturePlan.roots], ...(budget.losses.size ? { fallbackReason: [...budget.losses].join("; ") } : {}) };
-    } catch (error) {
-      budget.note(`after-execution observation failed: ${message(error)}`);
-      budget.pause();
-      return { exitCode, fallback: { added: [], edited: [], deleted: [] }, fallbackResources: budget.report(), fallbackRoots: [...capturePlan.roots], fallbackReason: [...budget.losses].join("; ") };
-    }
-  }
 }
 
 /**
@@ -663,86 +472,6 @@ function finalUrlSegment(url: string): string | undefined {
   if (segment === undefined) return undefined;
   const name = segment.replace(/\.sh$/, "");
   return name.length === 0 ? undefined : name;
-}
-
-/**
- * Normalizes the captured journal into effects. A fallback diff has no journal, so its added paths
- * are fingerprinted from their on-disk state at record time: that is the only evidence a later
- * uninstall can verify, and it keeps `--no-capture` installs removable without relaxing the
- * planner's rule for records that genuinely lack a fingerprint. Mutations and deletions stay
- * detect-only because the legacy diff captured no before-image.
- */
-function buildEffects(window: InstallWindow, caseSensitive: boolean, backups: BackupPolicy, budget?: CaptureBudget): NormalizedEffects {
-  if (window.journal) {
-    return normalizeJournal({
-      journal: window.journal,
-      backups,
-      caseSensitive,
-      // Restorable only for bytes the window actually captured; anything else stays detect-only.
-      availableBeforeImages: new Set(window.journal.beforeImages?.keys() ?? []),
-    });
-  }
-
-  const changes = window.fallback ?? { added: [], edited: [], deleted: [] };
-  return {
-    owned: adoptedEntries(changes.added, budget, window.fallbackSnapshot ? (path) => !window.fallbackSnapshot!.has(path) : undefined),
-    mutated: changes.edited.map((path) => { budget?.event({ path, kind: "mutation" }); return { path }; }),
-    deleted: changes.deleted.map((path) => { budget?.event({ path, kind: "deletion" }); return { path }; }),
-    diagnostics: [],
-  };
-}
-
-/**
- * Persists the before-image bytes the capture window collected and drops any restore claim whose
- * blob was not actually stored, so a record never advertises a restore `getBlob` cannot perform
- * (D2, plan section 9 item 5). Off by default: with backups disabled there is nothing captured.
- */
-async function storeBeforeImages(
-  effects: NormalizedEffects,
-  journal: Journal | undefined,
-  storage: FileStorage,
-  backups: BackupPolicy,
-): Promise<void> {
-  const images = journal?.beforeImages;
-  for (const entry of [...effects.mutated, ...effects.deleted]) {
-    const id = entry.beforeBlob;
-    if (id === undefined) continue;
-    const bytes = backups.enabled ? images?.get(id) : undefined;
-    if (bytes === undefined) {
-      delete entry.beforeBlob;
-      continue;
-    }
-    // Staging is discarded once the installer returns; a staged image not already published there
-    // cannot be published now, so its claim becomes detect-only instead of failing after execution.
-    const stored = await storage.captureBeforeImage(bytes).catch((error: unknown) => {
-      if (bytes instanceof Uint8Array || !(error instanceof BlobCorruptionError)) throw error;
-      return undefined;
-    });
-    if (stored === undefined || stored.id !== id) delete entry.beforeBlob;
-  }
-}
-
-function buildCapture(window: InstallWindow, effects: NormalizedEffects, clock: () => number, exclusions: string[]): CaptureInfo {
-  const at = new Date(clock()).toISOString();
-  const segment: CaptureSegment = window.coverage
-    ? { ...window.coverage.segment }
-    : { kind: "install", startedAt: at, endedAt: at, partialReason: "capture disabled for this install" };
-  segment.backend = window.coverage?.backend ?? "none";
-  segment.captureEngineVersion = VERSION;
-  segment.exitCode = window.exitCode;
-  if (exclusions.length) segment.excludedRoots = [...new Set(exclusions)];
-  if (window.fallbackResources) segment.resources = window.fallbackResources;
-  Object.assign(segment, normalizationDetails(effects));
-  if (window.fallbackRoots) segment.roots = window.fallbackRoots;
-  if (window.fallbackReason) segment.partialReason = combineReasons(segment.partialReason, window.fallbackReason);
-  let completeness: CaptureCompleteness = window.coverage?.completeness ?? "heuristic";
-  if (window.fallbackReason) completeness = "partial";
-
-  return {
-    backend: window.coverage?.backend ?? "none",
-    completeness,
-    segments: [segment],
-  };
 }
 
 /**
@@ -813,11 +542,6 @@ async function removePrevious(
   }
 
   await storage.removeRecord(existing.id, existing.revision);
-}
-
-/** Joins two optional coverage reasons; either side may be absent. */
-function combineReasons(existing: string | undefined, next: string): string {
-  return existing === undefined || existing.length === 0 ? next : `${existing}; ${next}`;
 }
 
 function message(error: unknown): string {

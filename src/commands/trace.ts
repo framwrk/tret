@@ -8,31 +8,23 @@
 // records this window's coverage next to it.
 
 import type { AbsolutePath, CaptureSegment, DeletedEntry, MutatedEntry, OwnedEntry, RecordV3 } from "../types";
-import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE, VERSION } from "../constants";
-import { captureBackendFor, heuristicCaptureBackendFor } from "../lib/capture/current";
+import { CaptureAttachError, prepareObservedRun } from "../lib/observed-run";
+import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE } from "../constants";
 import { claimedByOthers, sharedClaim } from "../lib/uninstall-planner";
 import { collapseOwned, recordedKindNeedsAttention, summarizeKinds } from "../lib/owned-tree";
 import { confirm, log } from "../lib/utilities";
-import { currentPlatform, processPrivilege } from "../lib/platform";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { formatTraceObservations, traceObservations } from "../lib/capture/trace-observations";
-import { heuristicFallbackRoots, runCaptureFallback } from "../lib/capture/fallback";
 import { BeforeExecutionError } from "../lib/session";
 import type { CaptureBackend } from "../lib/capture/backend";
-import { CaptureBudgetError } from "../lib/capture/budget";
-import { CaptureConsentError } from "../lib/capture/preflight";
 import { DEFAULT_BACKUP_POLICY } from "../lib/store";
 import { FileStorage } from "../lib/store";
 import type { NormalizedEffects } from "../lib/capture/normalize";
 import type { RecordSession } from "../lib/record-session";
+import { currentPlatform } from "../lib/platform";
 import { fail } from "../lib/failure";
 import { installObservationRoots } from "../lib/platform/roots";
-import { normalizationDetails } from "../lib/capture/diagnostics";
-import { normalizeJournal } from "../lib/journal/normalize";
-import { prepareCapture } from "../lib/capture/preflight";
-import { runProgram } from "../lib/installer";
 import { withRecord } from "../lib/record-session";
-import { withTracedEvidence } from "../lib/records-v4";
 
 /** Why a path the trace saw was not merged into the record. */
 export type TraceSkipReason = "already-tracked" | "claimed-by-other";
@@ -163,12 +155,10 @@ async function traceRecord({ storage, records, record }: RecordSession, yes: boo
 
   if (!yes && (isJsonMode() || !process.stdin.isTTY))
     fail("trace-consent", isJsonMode() ? "pass --yes to trace without a prompt in JSON mode" : "there is no terminal to confirm on; pass --yes to trace without a prompt", EXIT_BLOCKED);
-  const platform = currentPlatform();
-  const roots = options.roots ?? installObservationRoots(platform);
-  const capturePlan = await prepareCapture({
-    primary: options.backend ?? captureBackendFor(platform, record.caseSensitive),
-    fallback: options.fallbackBackend ?? heuristicCaptureBackendFor(platform, record.caseSensitive),
-    roots, backups: DEFAULT_BACKUP_POLICY, childLaunch: !options.run, allowWeakerCapture: options.allowWeakerCapture,
+  const prepared = await prepareObservedRun({
+    kind: "trace", storage, program: options.run ? { run: options.run } : { path: record.executable },
+    roots: options.roots ?? installObservationRoots(currentPlatform()), caseSensitive: record.caseSensitive, backups: DEFAULT_BACKUP_POLICY,
+    allowWeakerCapture: options.allowWeakerCapture, backend: options.backend, fallbackBackend: options.fallbackBackend, now: options.now,
   });
 
   // Ask before running the tool. Tracing runs the real program, so it is never silent: JSON mode and
@@ -184,108 +174,39 @@ async function traceRecord({ storage, records, record }: RecordSession, yes: boo
     }
   }
 
-  if (storage instanceof FileStorage) await storage.prepareCurrentFormat();
-  const operationLog = storage instanceof FileStorage ? storage.operations : undefined;
-  let operation = operationLog?.begin("trace", [record]);
-  if (operation && operationLog) operation = operationLog.checkpoint(operation, { checkpoint: record, execution: { recordId: record.id, roots: capturePlan.roots, executable: record.executable } });
-
-  // Capture starts before the tool runs and the tool is a descendant of this process, so the whole
-  // invocation is inside the observed tree. A backend that cannot attach throws before `run`, so the
-  // tool is never run unwatched: the command then tries the labeled heuristic window, and if that
-  // also cannot attach it fails rather than running the tool without coverage at all.
-  const attempt = await runCaptureFallback({
-    primary: capturePlan.backend!,
-    fallback: capturePlan.fallback,
-    pid: process.pid,
-    ...(!options.run ? { command: { program: record.executable, args: [] } } : {}),
-    privilege: processPrivilege(),
-    roots: capturePlan.roots,
-    fallbackRoots: heuristicFallbackRoots(roots),
-    beforeFallback: capturePlan.beforeFallback,
-    budget: capturePlan.budget,
-    kind: "trace",
-    beforeRun: async (session) => {
-      if (!operation || !operationLog) return;
-      operation = operationLog.checkpoint(operation, { execution: { recordId: record.id, roots: capturePlan.roots, executable: record.executable, resources: capturePlan.budget.report() }, pins: [...(session.beforeImages?.keys() ?? [])], ...(session.baseline ? { baseline: session.baseline } : {}) });
-      for (const [id, bytes] of session.beforeImages ?? []) {
-        capturePlan.budget.check();
-        const stored = await storage.putBlob(bytes);
-        if (stored.id !== id) throw new Error("capture before-image does not match its content address");
-      }
-      operation = operationLog.checkpoint(operation, { stage: "running", unknownSince: new Date().toISOString() });
-    },
-    onCheckpoint: async (journal, observedAt) => {
-      if (operation && operationLog) operation = operationLog.checkpoint(operation, { stage: "running", checkpointAt: observedAt,
-        capture: { backend: journal.backend, completeness: "partial", events: journal.events, partialReason: journal.partialReason, resources: journal.resources } });
-    },
-    run: (session) => options.run?.() ?? session.runProgram?.() ?? runProgram(record.executable),
-    ...(options.now === undefined ? {} : { now: options.now }),
-    onPrimaryFailure: (error) =>
-      log(`capture unavailable (${message(error)}); tracing the tool with a heuristic window`),
-  }).catch((error: unknown) => {
-    if ((error instanceof CaptureConsentError || error instanceof CaptureBudgetError || error instanceof BeforeExecutionError) && operation && operationLog)
-      operation = operationLog.checkpoint(operation, { stage: "partial", execution: { recordId: record.id, roots: capturePlan.roots, executable: record.executable, resources: capturePlan.budget.report() }, reason: `tool was not run: ${error.message}` });
+  const observed = await prepared.run(record).catch((error: unknown) => {
     if (error instanceof BeforeExecutionError) fail("trace-before-execution", error.message, EXIT_BLOCKED);
+    if (error instanceof CaptureAttachError) fail("trace-capture", error.message);
     throw error;
   });
-  if (attempt.session === undefined) {
-    if (operation && operationLog)
-      operation = operationLog.checkpoint(operation, { stage: "partial", reason: "tool was not run because both capture backends failed to attach" });
-    fail(
-      "trace-capture",
-      `could not attach a capture window; the tool was not run: ${message(attempt.primaryError)}; heuristic fallback failed: ${message(attempt.fallbackError)}`,
-    );
-  }
-  const window = attempt.session;
-  if (operation && operationLog) {
-    operation = operationLog.checkpoint(operation, { stage: "captured", capture: {
-      backend: window.journal.backend, completeness: window.journal.completeness,
-      events: window.journal.events, ...(window.journal.resources ? { resources: window.journal.resources } : {}), ...(window.journal.partialReason ? { partialReason: window.journal.partialReason } : {}),
-    }, execution: { ...operation.execution!, exitCode: window.value } });
-  }
-
-  const effects = normalizeJournal({
-    journal: window.journal,
-    backups: DEFAULT_BACKUP_POLICY,
-    caseSensitive: record.caseSensitive,
-    availableBeforeImages: new Set(window.journal.beforeImages?.keys() ?? []),
-  });
+  const { captureError, coverage, effects } = observed;
 
   const merged = mergeTraceEffects(record, effects, records);
   const observations = traceObservations(record, effects, records);
-  const segment: CaptureSegment = {
-    ...window.coverage.segment,
-    backend: window.coverage.backend,
-    captureEngineVersion: VERSION,
-    exitCode: window.value,
-    excludedRoots: roots.filter((root) => !window.coverage.roots.includes(root)),
-    observations,
-    ...normalizationDetails(effects),
-  };
-  const updated = withTracedEvidence({
+  const segment: CaptureSegment = { ...observed.segment, observations };
+  const updated: RecordV3 = {
     ...merged.record,
-    capture: { ...record.capture, ...(window.captureError !== undefined ? { completeness: record.capture.completeness === "heuristic" ? "heuristic" as const : "partial" as const } : {}), segments: [...(record.capture.segments ?? []), segment] },
-  }, window.journal, "trace");
-  if (operation && operationLog) operation = operationLog.checkpoint(operation, { checkpoint: updated, capture: { ...operation.capture!, observations, ...normalizationDetails(effects) } });
-  await storage.saveRecord(updated, "trace");
-  if (operation && operationLog) operationLog.checkpoint(operation, { stage: window.error !== undefined || window.captureError !== undefined || window.value !== 0 || capturePlan.budget.fatalError ? "partial" : "completed" });
+    capture: { ...record.capture, ...(captureError !== undefined ? { completeness: record.capture.completeness === "heuristic" ? "heuristic" as const : "partial" as const } : {}), segments: [...(record.capture.segments ?? []), segment] },
+  };
+  const partial = captureError !== undefined || observed.budgetError !== undefined || observed.exitCode !== 0;
+  await observed.save(updated, { stage: partial ? "partial" : "completed", observations });
 
-  if (window.captureError !== undefined)
-    fail("trace-capture-partial", `the tool ran, but capture checkpoint or close failed; retained available evidence: ${message(window.captureError)}`, EXIT_ERROR);
+  if (captureError !== undefined)
+    fail("trace-capture-partial", `the tool ran, but capture checkpoint or close failed; retained available evidence: ${message(captureError)}`, EXIT_ERROR);
 
-  if (capturePlan.budget.fatalError)
-    fail("trace-capture-partial", `the tool ran, but capture exceeded its budget; retained the unknown segment and recovery receipt: ${capturePlan.budget.fatalError.message}`, EXIT_ERROR);
+  if (observed.budgetError)
+    fail("trace-capture-partial", `the tool ran, but capture exceeded its budget; retained the unknown segment and recovery receipt: ${observed.budgetError.message}`, EXIT_ERROR);
 
-  const exitCode = window.value ?? 1;
+  const exitCode = observed.exitCode ?? 1;
   if (isJsonMode()) {
     emitJson({
       ok: true,
       command: "trace",
       tool: record.name,
       id: record.id,
-      backend: window.coverage.backend,
-      completeness: window.coverage.completeness,
-      events: window.coverage.events,
+      backend: coverage.backend,
+      completeness: coverage.completeness,
+      events: coverage.events,
       exitCode,
       segment,
       added: {
@@ -301,7 +222,7 @@ async function traceRecord({ storage, records, record }: RecordSession, yes: boo
   }
 
   log(`trace ${record.name}`);
-  log(`\tobserved ${window.coverage.backend}: ${describeCoverage(window.coverage)}`);
+  log(`\tobserved ${coverage.backend}: ${describeCoverage(coverage)}`);
   for (const line of formatTraceObservations(observations)) log(`\t${line}`);
   log(`\ttrace window ${segment.startedAt} → ${segment.endedAt ?? segment.startedAt}`);
   if (exitCode !== 0) log(`\tthe tool exited with code ${exitCode}; the trace is still recorded`);

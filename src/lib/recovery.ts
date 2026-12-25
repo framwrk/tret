@@ -6,9 +6,8 @@ import type { RecordV3 } from "../types";
 import { applyNativeAction } from "./native-action";
 import { buildCleanupPlan } from "./cleanup-plan";
 import { cleanupClaimChecker } from "./delegated-removal";
+import { effectsFromJournal } from "./observed-run";
 import { nativeRestoreSource } from "./restore-source";
-import { normalizationDetails } from "./capture/diagnostics";
-import { normalizeJournal } from "./journal/normalize";
 import { reduceRecordForRetry } from "./removal";
 import { traceObservations } from "./capture/trace-observations";
 import { withTracedEvidence } from "./records-v4";
@@ -60,16 +59,15 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
       let available = checkpoint;
       let normalizedCapture = operation.capture;
       if (operation.capture && (checkpoint.capture.backend === "pending" || operation.kind === "trace")) {
-        const effects = normalizeJournal({
-          journal: operation.capture,
+        const { effects, details } = effectsFromJournal(operation.capture, {
           caseSensitive: checkpoint.caseSensitive,
           backups: checkpoint.captureSettings?.backups ?? { enabled: false, sizeLimitBytes: 1024 * 1024 },
-          availableBeforeImages: new Set(operation.pins),
+          beforeImages: operation.pins,
         });
         const observations = operation.kind === "trace" ? traceObservations(
           operation.priorRecords.find(record => record.id === checkpoint.id) ?? checkpoint, effects, records,
         ) : undefined;
-        normalizedCapture = { ...operation.capture, ...(observations ? { observations } : {}), ...normalizationDetails(effects) };
+        normalizedCapture = { ...operation.capture, ...(observations ? { observations } : {}), ...details };
         const segments = pendingTrace
           ? [
               ...checkpoint.capture.segments,
@@ -95,7 +93,7 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
             ...checkpoint.capture,
             backend: operation.kind === "trace" ? checkpoint.capture.backend : operation.capture.backend,
             segments: segments.map((segment, index, all) =>
-              index === all.length - 1 ? { ...segment, ...(observations ? { observations } : {}), ...normalizationDetails(effects) } : segment,
+              index === all.length - 1 ? { ...segment, ...(observations ? { observations } : {}), ...details } : segment,
             ),
           },
         };
