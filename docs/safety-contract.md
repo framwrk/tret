@@ -64,6 +64,14 @@ it, records the omission as a capture loss, and the segment reports partial
 coverage. Mode changes made through `fchmodat2` are then not observed. If strace
 exits before attaching, the refusal includes strace's own first error line.
 
+Some requested syscalls exist only on certain architectures: `utime`, `utimes` and
+`futimesat`, and the 32-bit names `utimensat_time64`, `mmap2` and `sendfile64`.
+Tret asks strace to skip any it does not know. A skipped name is not a capture
+loss, because no program strace can follow there is able to call it. Where they
+exist, timestamp changes made through these calls, shared writable file mappings
+and kernel-side copies reduce coverage like their `utimensat`, `mmap` and
+`sendfile` equivalents.
+
 Fanotify is available only to development code that explicitly injects
 `attachFanotify` into `LinuxCaptureBackend` with a chosen helper path. Its journal
 always reports partial coverage. Its event fidelity is unverified, and the partial

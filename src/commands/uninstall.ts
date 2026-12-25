@@ -1,16 +1,16 @@
-import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
-import { FileStorage, collectUnreferencedBlobs } from "../lib/store";
+import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE } from "../constants";
+import { type FileStorage, collectUnreferencedBlobs } from "../lib/store";
 import { VerifiedUninstallPlanner, formatUninstallPlan } from "../lib/uninstall-planner";
 import { applyUninstallPlan, formatOutcomes, reduceRecordForRetry } from "../lib/removal";
 import { confirm, log } from "../lib/utilities";
 import { emitJson, isJsonMode } from "../lib/json-output";
-import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
+import type { RecordSession } from "../lib/record-session";
 import type { RecordV3 } from "../types";
 import { buildCleanupPlan } from "../lib/cleanup-plan";
 import { fail } from "../lib/failure";
 import { operationMatches } from "../lib/operation-log";
 import { runLogPhase } from "../lib/runlog";
-import { runStoreOperation } from "../lib/command-operation";
+import { withRecord } from "../lib/record-session";
 
 /** How to run one uninstall. Every choice is named and required, so none can be swapped or left out. */
 export type UninstallOptions = { dryRun: boolean; yes: boolean; force: boolean; approvedOnly: boolean; all: boolean };
@@ -22,36 +22,26 @@ export type UninstallOptions = { dryRun: boolean; yes: boolean; force: boolean; 
  * escalated for: the plan reports that sudo is required (D8).
  */
 export async function uninstall(name: string | undefined, options: UninstallOptions): Promise<void> {
-  const { dryRun, yes, force, approvedOnly, all } = options;
   if (!name || name.startsWith("--")) {
     fail("uninstall-usage", "uninstall requires a tool name: tret uninstall <name> [--dry-run] [--yes] [--force]", EXIT_USAGE);
   }
 
-  const storage = new FileStorage();
-  if (!dryRun && !storage.inOperation) return runStoreOperation(storage, () => uninstall(name, options));
-  let records: RecordV3[];
-  try {
-    records = await storage.loadRecords();
-  } catch (error) {
-    fail("uninstall-records", `could not read the install records: ${message(error)}`);
-  }
+  return withRecord("uninstall", name, (session) => uninstallRecord(session, options), {
+    readOnly: options.dryRun,
+    unselected: (reason, storage) => {
+      if (reason === "ambiguous") return false;
+      const receipts = storage.operations.list().filter((operation) => operationMatches(operation, name));
+      if (receipts.length) fail("uninstall-evidence-only", `only recovery evidence remains; inspect ${name} or run tret recover ${receipts.at(-1)!.id}`, EXIT_BLOCKED);
+      return false;
+    },
+  });
+}
 
-  // Every command that acts on one record resolves its argument the same way (plan 03 item 4):
-  // an exact id wins, an exact name resolves only when unique, and several name matches list the ids.
-  const selection = selectRecord(records, name);
-  if (!selection.ok) {
-    if (selection.reason === "ambiguous") {
-      for (const candidate of formatSelectionCandidates(selection)) log(`\t${candidate}`);
-      fail("uninstall-ambiguous", selection.message, EXIT_AMBIGUOUS);
-    }
-    const receipts = storage.operations.list().filter((operation) => operationMatches(operation, name!));
-    if (receipts.length) fail("uninstall-evidence-only", `only recovery evidence remains; inspect ${name} or run tret recover ${receipts.at(-1)!.id}`, EXIT_BLOCKED);
-    fail("uninstall-not-found", selection.message, EXIT_NOT_FOUND);
-  }
-  const record = selection.record;
+async function uninstallRecord({ storage, records, record }: RecordSession, options: UninstallOptions): Promise<void> {
+  const { dryRun, yes, force, approvedOnly, all } = options;
   // The selector may be a record id; user-facing text, JSON `tool`, and PATH-line matching all use
   // the record's display name, while the id stays alongside it in JSON.
-  name = record.name;
+  const name = record.name;
 
   runLogPhase("plan");
   const { target, plan, fullPlan, conflicts, blocked, blockedShell } = await buildCleanupPlan(record, records, {
@@ -270,8 +260,4 @@ async function persistRetry(storage: FileStorage, reduced: RecordV3): Promise<vo
     return;
   }
   await storage.saveRecord(reduced);
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

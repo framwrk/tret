@@ -1,13 +1,12 @@
 import type { LinuxTracer, TracerStatus } from "./tracer";
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { parseStraceOutput, straceTraceSet } from "./strace";
 import type { AbsolutePath } from "../../../types";
 import { LinuxCaptureBackend } from "./backend";
-import { STRACE_TRACE_SET } from "./tracer";
 import type { TracerResult } from "./raw";
 import { join } from "node:path";
 import { normalizeJournal } from "../normalize";
-import { parseStraceOutput } from "./strace";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 
@@ -51,7 +50,7 @@ class ParentStraceTracer implements LinuxTracer {
       "-s",
       "4096",
       "-e",
-      `trace=${STRACE_TRACE_SET}`,
+      `trace=${straceTraceSet()}`,
       "-o",
       this.outputFile,
       "bash",
@@ -101,6 +100,31 @@ class ParentStraceTracer implements LinuxTracer {
 }
 
 describe.skipIf(!ENABLED)("linux real-strace smoke", () => {
+  // Only x86-64 has these calls natively; libc no longer issues them, so they are made by number.
+  test.skipIf(process.arch !== "x64")("legacy timestamp calls are requested from strace and reported as losses", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tret-smoke-utime-"));
+    try {
+      const target = join(dir, "file");
+      const output = join(dir, "trace.out");
+      writeFileSync(target, "");
+      const program = `
+        const { dlopen, ptr } = require("bun:ffi");
+        const libc = dlopen("libc.so.6", { syscall: { args: ["i64", "i64", "ptr", "ptr"], returns: "i64" } });
+        const path = ptr(Buffer.from(process.argv[1] + "\\0"));
+        const call = (number, first, second) => Number(libc.symbols.syscall(number, first, second, null));
+        const results = [call(132, path, null), call(235, path, null), call(261, -100, path)];
+        if (results.some((result) => result !== 0)) throw new Error(results.join());
+      `;
+      const run = Bun.spawnSync([STRACE as string, "-f", "-ttt", "-y", "-q", "-e", `trace=${straceTraceSet()}`, "-o", output, process.execPath, "-e", program, target]);
+      expect(run.stderr.toString()).toBe("");
+      expect(run.exitCode).toBe(0);
+      const { unsupported } = parseStraceOutput(readFileSync(output, "utf8"));
+      expect(unsupported).toEqual(expect.arrayContaining(["futimesat", "utime", "utimes"]));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("captures a representative installer through the shipped backend", async () => {
     const home = mkdtempSync(join(tmpdir(), "tret-smoke-"));
     const traceDir = mkdtempSync(join(tmpdir(), "tret-smoke-trace-"));
