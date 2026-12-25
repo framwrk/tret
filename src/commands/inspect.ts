@@ -7,21 +7,22 @@
 // planner `uninstall` uses runs in preview mode, so the preview cannot diverge from the real plan.
 
 import type { CaptureCompleteness, CaptureSegment, OwnedKind, OwnershipConfidence, Privilege, RecordV3 } from "../types";
-import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
+import { EXIT_BLOCKED, EXIT_USAGE } from "../constants";
 import { type PathLine, ROUTINE_CONFLICTS, collapseOwned, collapsePathLines, summarizeKinds } from "../lib/owned-tree";
 import { RecoveryLimitError, RecoveryRetentionError } from "../lib/recovery-retention";
 import type { UninstallPlanner, UninstallVerification } from "../lib/uninstall-planner";
 import { VerifiedUninstallPlanner, inspectPath } from "../lib/uninstall-planner";
 import { emitJson, isJsonMode } from "../lib/json-output";
-import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
 import { operationMatches, operationSummary } from "../lib/operation-log";
 import { FileStorage } from "../lib/store";
+import type { RecordSession } from "../lib/record-session";
 import { buildCleanupPlan } from "../lib/cleanup-plan";
 import { fail } from "../lib/failure";
 import { formatTraceObservations } from "../lib/capture/trace-observations";
 import { formatWindow } from "../lib/session";
 import { log } from "../lib/utilities";
 import { ownershipConfidence } from "../lib/ownership";
+import { withRecord } from "../lib/record-session";
 
 /** One owned path and what the on-disk state says about it. */
 export type InspectOwned = {
@@ -309,32 +310,25 @@ export async function inspect(selector: string | undefined, options: { all?: boo
     fail("inspect-usage", "inspect requires a tool name or record id: tret inspect <tool>", EXIT_USAGE);
   }
 
-  let records: RecordV3[];
-  try {
-    records = await new FileStorage().loadRecords();
-  } catch (error) {
-    fail("inspect-records", `could not read the install records: ${message(error)}`);
-  }
-
-  const selection = selectRecord(records, selector);
-  const receipts = relatedReceipts(selection.ok ? selection.record.id : selector);
-  if (!selection.ok) {
-    if (selection.reason === "ambiguous") {
-      for (const candidate of formatSelectionCandidates(selection)) log(`\t${candidate}`);
-      fail("inspect-ambiguous", selection.message, EXIT_AMBIGUOUS);
-    }
-    if (receipts.length) {
+  return withRecord("inspect", selector, (session) => inspectRecord(session, options), {
+    readOnly: true,
+    unselected: (reason) => {
+      // Read before an ambiguous name is reported, so unreadable receipts are never hidden by it.
+      const receipts = relatedReceipts(selector);
+      if (reason === "ambiguous" || receipts.length === 0) return false;
       if (isJsonMode()) emitJson({ ok: true, command: "inspect", tool: { name: selector, state: "receipt-only", receipts: receipts.map(operationSummary) } });
       else {
         log(`recovery evidence for ${selector}; no active record remains`);
         for (const receipt of receipts) log(`\t${receipt.id}: ${receipt.stage}; inspect with tret recover ${receipt.id}`);
       }
-      return;
-    }
-    fail("inspect-not-found", selection.message, EXIT_NOT_FOUND);
-  }
+      return true;
+    },
+  });
+}
 
-  const report = await buildInspectReport(selection.record, records);
+async function inspectRecord({ records, record }: RecordSession, options: { all?: boolean }): Promise<void> {
+  const receipts = relatedReceipts(record.id);
+  const report = await buildInspectReport(record, records);
   if (isJsonMode()) {
     emitJson({ ok: true, command: "inspect", tool: { ...report, receipts: receipts.map(operationSummary) } });
     return;
@@ -539,8 +533,4 @@ function relatedReceipts(selector: string) {
     if (error instanceof RecoveryRetentionError) fail("inspect-retention", error.message, EXIT_BLOCKED);
     throw error;
   }
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

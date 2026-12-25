@@ -8,15 +8,14 @@
 // claimant, because that would stop tracking a path rather than resolve a conflict.
 
 import { type Claim, unclaimSharedPath } from "../lib/claims";
-import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
-import { FileStorage, collectUnreferencedBlobs } from "../lib/store";
+import { EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
 import { emitJson, isJsonMode } from "../lib/json-output";
-import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
-import type { RecordV3 } from "../types";
+import type { RecordSession } from "../lib/record-session";
+import { collectUnreferencedBlobs } from "../lib/store";
 import { fail } from "../lib/failure";
 import { log } from "../lib/utilities";
 import { resolve } from "node:path";
-import { runStoreOperation } from "../lib/command-operation";
+import { withRecord } from "../lib/record-session";
 
 /** Drops one record's claim on a shared path without touching disk or the other record. */
 export async function unclaim(selector: string | undefined, rawPath: string | undefined): Promise<void> {
@@ -24,25 +23,10 @@ export async function unclaim(selector: string | undefined, rawPath: string | un
     fail("unclaim-usage", "unclaim requires a tool name or record id and a path: tret unclaim <tool> <path>", EXIT_USAGE);
   }
 
-  const storage = new FileStorage();
-  if (!storage.inOperation) return runStoreOperation(storage, () => unclaim(selector, rawPath));
-  let records: RecordV3[];
-  try {
-    records = await storage.loadRecords();
-  } catch (error) {
-    fail("unclaim-records", `could not read the install records: ${message(error)}`);
-  }
+  return withRecord("unclaim", selector, (session) => unclaimRecord(session, rawPath));
+}
 
-  const selection = selectRecord(records, selector);
-  if (!selection.ok) {
-    if (selection.reason === "ambiguous") {
-      for (const candidate of formatSelectionCandidates(selection)) log(`\t${candidate}`);
-      fail("unclaim-ambiguous", selection.message, EXIT_AMBIGUOUS);
-    }
-    fail("unclaim-not-found", selection.message, EXIT_NOT_FOUND);
-  }
-
-  const record = selection.record;
+async function unclaimRecord({ storage, records, record }: RecordSession, rawPath: string): Promise<void> {
   const path = resolve(rawPath);
   const result = unclaimSharedPath(record, path, records, storage.homeDir);
 
@@ -93,8 +77,4 @@ function describeClaim(claim: Claim): string {
     case "same-object":
       return `: it is the same object as ${claim.path}`;
   }
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
