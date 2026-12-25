@@ -9,9 +9,9 @@ import type { FilesystemIdentity } from "./filesystem-identity";
 import type { ManualCleanup } from "./system-scope";
 import type { Storage } from "./storage";
 import { candidateEffects } from "./records-v4";
-import { cleanupClaimChecker } from "./delegated-removal";
 import { filesystemIdentity } from "./filesystem-identity";
 import { join } from "node:path";
+import { otherClaims } from "./claims";
 
 /** Current on-disk state of one path, used to verify before removing or restoring it. */
 export type UninstallVerification = {
@@ -185,106 +185,6 @@ function depth(path: AbsolutePath): number {
   return path.split("/").filter(Boolean).length;
 }
 
-/** Every path any record other than `selfId` claims, prepared for case-correct overlap checks (D10). */
-export type OtherClaims = {
-  /** Raw paths, matched exactly whatever the case behavior. */
-  exact: Set<AbsolutePath>;
-  /** Case-folded paths claimed by records whose filesystem was case-insensitive. */
-  foldedInsensitive: Set<string>;
-  /** Case-folded paths from every other record, for a case-insensitive record being planned. */
-  foldedAll: Set<string>;
-};
-
-export function claimedByOthers(records: RecordV3[], selfId: string): OtherClaims {
-  const claims: OtherClaims = { exact: new Set(), foldedInsensitive: new Set(), foldedAll: new Set() };
-  for (const record of records) {
-    if (record.id === selfId) continue;
-    for (const path of claimedPaths(record)) {
-      claims.exact.add(path);
-      claims.foldedAll.add(path.toLowerCase());
-      if (!record.caseSensitive) claims.foldedInsensitive.add(path.toLowerCase());
-    }
-  }
-  return claims;
-}
-
-function* claimedPaths(record: RecordV3): Generator<AbsolutePath> {
-  for (const entry of record.owned) yield entry.path;
-  for (const entry of record.mutated) yield entry.path;
-  for (const entry of record.deleted) yield entry.path;
-}
-
-/**
- * Whether any other record could claim `path` (D4). A case-folded match only counts when either
- * side recorded a case-insensitive filesystem (D10): on such a mount two spellings name one file,
- * so treating them as distinct claims would let an uninstall delete a path another record owns.
- */
-export function sharedClaim(claims: OtherClaims, path: AbsolutePath, caseSensitive: boolean): boolean {
-  if (claims.exact.has(path)) return true;
-  const folded = path.toLowerCase();
-  if (claims.foldedInsensitive.has(folded)) return true;
-  return !caseSensitive && claims.foldedAll.has(folded);
-}
-
-/** The record sections a claim can live in, in the order uninstall planning checks them. */
-export type OwnershipSection = "owned" | "mutated" | "deleted";
-
-/** Another record that still claims a path after an unclaim. */
-export type OwnershipClaimant = { id: string; name: string };
-
-/**
- * The outcome of dropping one record's claim on a path (D4). `not-claimed` means the selected record
- * does not claim the path; `not-shared` means it was the only claimant, so dropping the claim would
- * strand the path instead of resolving a conflict.
- */
-export type UnclaimResult =
-  | { ok: true; record: RecordV3; removed: OwnershipSection[]; remaining: OwnershipClaimant[] }
-  | { ok: false; reason: "not-claimed" | "not-shared" };
-
-/**
- * Drops `record`'s claim on one path, leaving every other record's claim and evidence untouched.
- * This is the explicit resolution for a `shared-owner` conflict: it changes no files and never
- * transfers a claim, so the remaining owner keeps exactly what its capture recorded. A case variant
- * matches only when either side recorded a case-insensitive filesystem, the same rule the planner
- * uses (D10). The record is returned unchanged when the path is not claimed or is not shared.
- */
-export function unclaimSharedPath(record: RecordV3, path: AbsolutePath, records: readonly RecordV3[]): UnclaimResult {
-  const remaining = records.filter((other) => other.id !== record.id && recordClaimsPath(other, path, record.caseSensitive));
-  // A case variant names the same file when either side's filesystem is case-insensitive (D10).
-  const foldCase = !record.caseSensitive || remaining.some((other) => !other.caseSensitive);
-  const matches = (candidate: AbsolutePath): boolean =>
-    candidate === path || (foldCase && candidate.toLowerCase() === path.toLowerCase());
-
-  const owned = record.owned.filter((entry) => !matches(entry.path));
-  const mutated = record.mutated.filter((entry) => !matches(entry.path));
-  const deleted = record.deleted.filter((entry) => !matches(entry.path));
-
-  const removed: OwnershipSection[] = [];
-  if (owned.length !== record.owned.length) removed.push("owned");
-  if (mutated.length !== record.mutated.length) removed.push("mutated");
-  if (deleted.length !== record.deleted.length) removed.push("deleted");
-
-  if (removed.length === 0) return { ok: false, reason: "not-claimed" };
-  if (remaining.length === 0) return { ok: false, reason: "not-shared" };
-
-  return {
-    ok: true,
-    record: { ...record, owned, mutated, deleted },
-    removed,
-    remaining: remaining.map(({ id, name }) => ({ id, name })),
-  };
-}
-
-/** Whether one record claims `path`, under the same D10 case model as `sharedClaim`. */
-function recordClaimsPath(record: RecordV3, path: AbsolutePath, plannedCaseSensitive: boolean): boolean {
-  const folded = path.toLowerCase();
-  for (const claim of claimedPaths(record)) {
-    if (claim === path) return true;
-    if ((!plannedCaseSensitive || !record.caseSensitive) && claim.toLowerCase() === folded) return true;
-  }
-  return false;
-}
-
 /**
  * The real planner: it verifies every owned, mutated, and deleted path against current disk state
  * before emitting anything, keeps shared paths and, unless forced, diverged paths, removes
@@ -305,9 +205,7 @@ export class VerifiedUninstallPlanner implements UninstallPlanner {
     const list = context.list ?? this.list;
     const force = context.force ?? false;
     const skipNonEmptyOwnedDirectories = context.skipNonEmptyOwnedDirectories ?? false;
-    const claims = claimedByOthers(context.otherRecords ?? [], record.id);
-    const canonicalClaims = cleanupClaimChecker(context.otherRecords ?? [], record, context.home);
-    const isShared = (path: AbsolutePath): boolean => sharedClaim(claims, path, record.caseSensitive) || canonicalClaims(path);
+    const isShared = otherClaims(context.otherRecords ?? [], record, context.home).has;
     const actions: UninstallAction[] = [];
     const candidates = new Map<string, ReturnType<typeof candidateEffects>>();
     for (const candidate of candidateEffects(record)) {

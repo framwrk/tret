@@ -1,13 +1,12 @@
 import type { ApplianceOutcome, ApplyUninstallResult } from "./removal";
 import { FileStorage, RecordRevisionError } from "./store";
-import { claimedByOthers, sharedClaim } from "./uninstall-planner";
 import type { DurableOperation } from "./operation-log";
 import type { RecordV3 } from "../types";
 import { applyNativeAction } from "./native-action";
 import { buildCleanupPlan } from "./cleanup-plan";
-import { cleanupClaimChecker } from "./delegated-removal";
 import { effectsFromJournal } from "./observed-run";
 import { nativeRestoreSource } from "./restore-source";
+import { otherClaims } from "./claims";
 import { reduceRecordForRetry } from "./removal";
 import { traceObservations } from "./capture/trace-observations";
 import { withTracedEvidence } from "./records-v4";
@@ -64,8 +63,9 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
           backups: checkpoint.captureSettings?.backups ?? { enabled: false, sizeLimitBytes: 1024 * 1024 },
           beforeImages: operation.pins,
         });
-        const observations = operation.kind === "trace" ? traceObservations(
-          operation.priorRecords.find(record => record.id === checkpoint.id) ?? checkpoint, effects, records,
+        const claims = operation.kind === "trace" ? otherClaims(records, checkpoint, storage.homeDir) : undefined;
+        const observations = claims ? traceObservations(
+          operation.priorRecords.find(record => record.id === checkpoint.id) ?? checkpoint, effects, claims,
         ) : undefined;
         normalizedCapture = { ...operation.capture, ...(observations ? { observations } : {}), ...details };
         const segments = pendingTrace
@@ -81,9 +81,8 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
             ]
           : checkpoint.capture.segments;
         const tracked = new Set([...checkpoint.owned, ...checkpoint.mutated, ...checkpoint.deleted].map((entry) => entry.path));
-        const claims = operation.kind === "trace" ? claimedByOthers(records, checkpoint.id) : undefined;
         const canMerge = (entry: { path: string }) =>
-          !tracked.has(entry.path) && (!claims || !sharedClaim(claims, entry.path, checkpoint.caseSensitive));
+          !tracked.has(entry.path) && !claims?.has(entry.path);
         available = {
           ...checkpoint,
           owned: [...checkpoint.owned, ...effects.owned.filter(canMerge)],
@@ -147,8 +146,8 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
     if (current && current.revision !== prior.revision && payload(current) !== payload(alreadyReduced))
       throw new RecordRevisionError(prior.id);
     const pending = application.plan.actions.slice(application.nextAction);
-    const shared = cleanupClaimChecker(records, prior, storage.homeDir);
-    if (pending.some((action) => shared(action.path)))
+    const shared = otherClaims(records, prior, storage.homeDir);
+    if (pending.some((action) => shared.has(action.path)))
       throw new Error("recovery scope overlaps another record's current claim");
     if (!current && pending.some((action) => action.action === "remove" || action.action === "restore"))
       throw new RecordRevisionError(prior.id);
