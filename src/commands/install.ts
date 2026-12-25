@@ -3,7 +3,6 @@ import type { BackupPolicy, NormalizedEffects } from "../lib/capture/normalize";
 import { BlobCorruptionError, DEFAULT_BACKUP_POLICY, FileStorage, collectUnreferencedBlobs } from "../lib/store";
 import type { CaptureBudget, CaptureResourceReport } from "../lib/capture/budget";
 import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE, VERSION } from "../constants";
-import { applyUninstallPlan, formatOutcomes, reduceRecordForRetry } from "../lib/removal";
 import { captureBackendFor, heuristicCaptureBackendFor } from "../lib/capture/current";
 import { caseSensitiveForPaths, currentPlatform, installObservationRoots, processPrivilege } from "../lib/platform";
 import { confirm, extractUrl, fetchScript, log, readLine, validateUrl } from "../lib/utilities";
@@ -13,22 +12,21 @@ import { describeManagedPackage, detectManagedPackage, withoutManagedGlobalPaths
 import { emitJson, emitJsonError, isJsonMode } from "../lib/json-output";
 import { heuristicFallbackRoots, runCaptureFallback } from "../lib/capture/fallback";
 import { runInstaller, runProgram, withInstaller } from "../lib/installer";
-import type { ApplianceOutcome } from "../lib/removal";
 import { BeforeExecutionError } from "../lib/session";
 import type { CaptureBackend } from "../lib/capture/backend";
 import { CaptureBudgetError } from "../lib/capture/budget";
 import { CaptureConsentError } from "../lib/capture/preflight";
 import type { CaptureSession } from "../lib/capture/backend";
+import type { CleanupRequest } from "../lib/cleanup-run";
 import type { DurableOperation } from "../lib/operation-log";
 import type { Journal } from "../lib/capture/events";
-import type { NativeActionReceipt } from "../lib/native-action";
 import type { SessionCoverage } from "../lib/session";
-import type { UninstallPlan } from "../lib/uninstall-planner";
 import { adoptedEntries } from "../lib/adoption";
 import { buildCleanupPlan } from "../lib/cleanup-plan";
 import { diff } from "../lib/diff";
 import { fail } from "../lib/failure";
 import { formatCoverage } from "../lib/session";
+import { formatOutcomes } from "../lib/removal";
 import { formatUninstallPlan } from "../lib/uninstall-planner";
 import { normalizationDetails } from "../lib/capture/diagnostics";
 import { normalizeJournal } from "../lib/journal/normalize";
@@ -36,6 +34,7 @@ import { pickExecutable } from "../lib/executable";
 import { prepareCapture } from "../lib/capture/preflight";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { runCleanup } from "../lib/cleanup-run";
 import { runLogPhase } from "../lib/runlog";
 import { runStoreOperation } from "../lib/command-operation";
 import { snapshot } from "../lib/snapshot";
@@ -287,22 +286,10 @@ export async function install(
 
   // A --force reinstall is an uninstall then install: the old tool and its record go first through
   // the same verified planner an explicit uninstall uses, so no stale owned path survives it.
-  let operation!: DurableOperation;
+  let operation: DurableOperation;
   if (existing && force) {
     runLogPhase("remove-previous");
-    await removePrevious(storage, existing, records, async (plan) => {
-      await storage.prepareCurrentFormat();
-      operation = storage.operations.begin("replace", [existing]);
-      operation = storage.operations.checkpoint(operation, {
-        stage: "applying", checkpoint: provisional, execution,
-        application: { plan, outcomes: [], nextAction: 0 },
-      });
-    }, (plan, outcomes, nextAction, native) => {
-      operation = storage.operations.checkpoint(operation, { application: {
-        ...operation.application, plan, outcomes, nextAction,
-        ...(native ? { native: { ...operation.application?.native, [native.index]: native.receipt } } : {}),
-      } });
-    });
+    operation = await removePrevious(storage, existing, records, { checkpoint: provisional, execution });
   } else {
     await storage.prepareCurrentFormat();
     operation = storage.operations.begin("install");
@@ -747,16 +734,16 @@ function buildCapture(window: InstallWindow, effects: NormalizedEffects, clock: 
 
 /**
  * Removes the previously recorded install through the verified planner before a --force reinstall.
- * A run the planner cannot finish keeps a reduced record so `tret uninstall <name>` can retry, and
- * stops the reinstall rather than stacking a second record on top of live paths.
+ * A run that cannot finish keeps a reduced record and a partial receipt, and stops the reinstall
+ * rather than stacking a second record on top of live paths. Otherwise the returned operation is
+ * still open, so the replacement's capture continues in the same receipt.
  */
 async function removePrevious(
   storage: FileStorage,
   existing: RecordV3,
   records: RecordV3[],
-  beforeApply: (plan: UninstallPlan) => Promise<void>,
-  checkpoint: (plan: UninstallPlan, outcomes: ApplianceOutcome[], nextAction: number, native?: { index: number; receipt: NativeActionReceipt }) => void,
-): Promise<void> {
+  replacement: NonNullable<CleanupRequest["replacement"]>,
+): Promise<DurableOperation> {
   log(`reinstalling ${existing.name}: removing the previous install first`);
   const { target: delegated, plan, conflicts, blocked, blockedShell } = await buildCleanupPlan(existing, records, {
     force: true, retainRuntime: false, getBlob: (id) => storage.getBlob(id),
@@ -780,39 +767,17 @@ async function removePrevious(
   }
   if (plan.requiresSudo && process.getuid?.() !== 0) fail("install-privilege", "previous cleanup requires root privileges; previous install is unchanged", EXIT_BLOCKED);
 
-  await beforeApply(plan);
-  let completed: ApplianceOutcome[] = [];
-  const result = await applyUninstallPlan(plan, {
-    storage,
-    beforeAction: async (index) => checkpoint(plan, completed, index),
-    afterAction: async (index, outcomes) => {
-      completed = [...outcomes];
-      checkpoint(plan, completed, index + 1);
+  const result = await runCleanup(storage, {
+    record: existing,
+    plan,
+    replacement,
+    report: (outcomes) => {
+      for (const line of formatOutcomes(outcomes, { record: target, hint: "each path was verified before removal" })) log(`\t${line}`);
     },
-    nativeCheckpoint: async (index, receipt) => checkpoint(plan, completed, index, { index, receipt }),
   });
-
-  const announced = new Set(
-    plan.actions
-      .filter((action) => action.action === "conflict" || action.action === "skip" || action.action === "detected")
-      .map((action) => action.path),
-  );
-  const unannounced = result.outcomes.filter(
-    (outcome) =>
-      !((outcome.outcome === "conflict" || outcome.outcome === "skipped" || outcome.outcome === "detected") && announced.has(outcome.path)),
-  );
-  for (const line of formatOutcomes(unannounced, { record: target, hint: "each path was verified before removal" })) log(`\t${line}`);
-
-  const incomplete = result.incomplete;
-  if (incomplete) {
-    const reduced = reduceRecordForRetry(target, result);
-    const remaining = reduced.owned.length + reduced.mutated.length + reduced.deleted.length;
-    if (remaining === 0) await storage.removeRecord(reduced.id, reduced.revision);
-    else await storage.saveRecord(reduced);
-    fail("install-previous-incomplete", "previous install could not be fully removed; run tret recover to inspect the interrupted operation and reconcile retained files before planning cleanup again", EXIT_ERROR);
-  }
-
-  await storage.removeRecord(existing.id, existing.revision);
+  if (result.status === "incomplete")
+    fail("install-previous-incomplete", `previous install could not be fully removed and the replacement was not run; ${result.advice}`, EXIT_ERROR);
+  return result.operation;
 }
 
 /** Joins two optional coverage reasons; either side may be absent. */
