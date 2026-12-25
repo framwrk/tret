@@ -2,8 +2,7 @@ import { FileStorage, RecordRevisionError } from "./store";
 import { recordPayload as payload, withTracedEvidence } from "./records-v4";
 import type { DurableOperation } from "./operation-log";
 import type { RecordV3 } from "../types";
-import { normalizationDetails } from "./capture/diagnostics";
-import { normalizeJournal } from "./journal/normalize";
+import { effectsFromJournal } from "./observed-run";
 import { otherClaims } from "./claims";
 import { resumeCleanup } from "./cleanup-run";
 import { traceObservations } from "./capture/trace-observations";
@@ -55,17 +54,16 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
       let available = checkpoint;
       let normalizedCapture = operation.capture;
       if (operation.capture && (checkpoint.capture.backend === "pending" || operation.kind === "trace")) {
-        const effects = normalizeJournal({
-          journal: operation.capture,
+        const { effects, details } = effectsFromJournal(operation.capture, {
           caseSensitive: checkpoint.caseSensitive,
           backups: checkpoint.captureSettings?.backups ?? { enabled: false, sizeLimitBytes: 1024 * 1024 },
-          availableBeforeImages: new Set(operation.pins),
+          beforeImages: operation.pins,
         });
         const claims = operation.kind === "trace" ? otherClaims(records, checkpoint, storage.homeDir) : undefined;
         const observations = claims ? traceObservations(
           operation.priorRecords.find(record => record.id === checkpoint.id) ?? checkpoint, effects, claims,
         ) : undefined;
-        normalizedCapture = { ...operation.capture, ...(observations ? { observations } : {}), ...normalizationDetails(effects) };
+        normalizedCapture = { ...operation.capture, ...(observations ? { observations } : {}), ...details };
         const segments = pendingTrace
           ? [
               ...checkpoint.capture.segments,
@@ -90,7 +88,7 @@ export async function resumeOperation(storage: FileStorage, id: string): Promise
             ...checkpoint.capture,
             backend: operation.kind === "trace" ? checkpoint.capture.backend : operation.capture.backend,
             segments: segments.map((segment, index, all) =>
-              index === all.length - 1 ? { ...segment, ...(observations ? { observations } : {}), ...normalizationDetails(effects) } : segment,
+              index === all.length - 1 ? { ...segment, ...(observations ? { observations } : {}), ...details } : segment,
             ),
           },
         };
