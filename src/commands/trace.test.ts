@@ -8,7 +8,9 @@ import { FileStorage } from "../lib/store";
 import type { NormalizedEffects } from "../lib/capture/normalize";
 import type { RecordV3 } from "../types";
 import { join } from "node:path";
+import { otherClaims } from "../lib/claims";
 import { tmpdir } from "node:os";
+import { traceObservations } from "../lib/capture/trace-observations";
 import { withWeakerCaptureConsent } from "../lib/fixtures/capture-consent";
 
 // Cover for `tret trace` (plan 03 item 2). The merge is tested as a pure function: only what the
@@ -121,7 +123,7 @@ describe("mergeTraceEffects", () => {
       deleted: [{ path: "/h/removed-old" }],
     });
 
-    const result = mergeTraceEffects(target, added, [target]);
+    const result = mergeTraceEffects(target, added, otherClaims([target], target));
 
     expect(result.added).toEqual({ owned: added.owned, mutated: added.mutated, deleted: added.deleted });
     expect(result.skipped).toEqual([]);
@@ -134,7 +136,7 @@ describe("mergeTraceEffects", () => {
     const target = record();
     const before = JSON.parse(JSON.stringify(target)) as unknown;
 
-    const result = mergeTraceEffects(target, effects({ owned: [{ path: "/h/a", kind: "file" }] }), [target]);
+    const result = mergeTraceEffects(target, effects({ owned: [{ path: "/h/a", kind: "file" }] }), otherClaims([target], target));
 
     expect(result.record).not.toBe(target);
     expect(result.record.owned).not.toBe(target.owned);
@@ -143,7 +145,7 @@ describe("mergeTraceEffects", () => {
 
   test("adds nothing and changes nothing when the trace saw nothing", () => {
     const target = record({ owned: [{ path: "/h/installed", kind: "file", installedHash: h("i") }] });
-    const result = mergeTraceEffects(target, effects(), [target]);
+    const result = mergeTraceEffects(target, effects(), otherClaims([target], target));
 
     expect(result.added).toEqual({ owned: [], mutated: [], deleted: [] });
     expect(result.skipped).toEqual([]);
@@ -158,7 +160,7 @@ describe("mergeTraceEffects", () => {
       test(`a traced ${traced} path already recorded as ${existing} is skipped`, () => {
         const path = "/h/shared-path";
         const target = recordWithExisting(existing, path);
-        const result = mergeTraceEffects(target, effectsAt(traced, path), [target]);
+        const result = mergeTraceEffects(target, effectsAt(traced, path), otherClaims([target], target));
 
         expect(result.skipped).toEqual([{ path, reason: "already-tracked" }]);
         expect(result.added).toEqual({ owned: [], mutated: [], deleted: [] });
@@ -181,7 +183,7 @@ describe("mergeTraceEffects", () => {
         mutated: [{ path: "/h/claimed" }],
         deleted: [{ path: "/h/claimed" }],
       }),
-      [target, other],
+      otherClaims([target, other], target),
     );
 
     expect(result.skipped).toEqual([
@@ -193,6 +195,37 @@ describe("mergeTraceEffects", () => {
     expect(result.record).toEqual(target);
   });
 
+  test("skips a path inside another record's managed root, and the window report agrees", () => {
+    const other = record({
+      id: "rec-other",
+      name: "other-tool",
+      executable: "/h/bin/other",
+      managedInstall: { kind: "pi", layout: "releases-v1", root: "/h/other-root" },
+    });
+    const target = record();
+    const observed = effects({
+      owned: [
+        { path: "/h/other-root/releases/1/file", kind: "file" },
+        { path: "/h/bin", kind: "directory" },
+        { path: "/h/new", kind: "file" },
+      ],
+      mutated: [{ path: "/h/bin/other" }],
+      deleted: [{ path: "/h/other-root/old" }, { path: "/h/other-root-two" }],
+    });
+    const claims = otherClaims([target, other], target);
+
+    const merged = mergeTraceEffects(target, observed, claims);
+    const report = traceObservations(target, observed, claims);
+
+    expect(merged.skipped).toEqual(
+      ["/h/other-root/releases/1/file", "/h/bin", "/h/bin/other", "/h/other-root/old"].map((path) => ({ path, reason: "claimed-by-other" })),
+    );
+    const paths = (disposition: string) => report.entries.filter((entry) => entry.disposition === disposition).map((entry) => entry.path);
+    expect(paths("claimed-by-other")).toEqual(merged.skipped.map((skip) => skip.path));
+    expect(paths("new-candidate")).toEqual(["/h/new", "/h/other-root-two"]);
+    expect([...merged.added.owned, ...merged.added.deleted].map((entry) => entry.path)).toEqual(paths("new-candidate"));
+  });
+
   test("another record's mutated or deleted path is a claim too", () => {
     for (const kind of ["mutated", "deleted"] as const) {
       const other = record({
@@ -200,7 +233,7 @@ describe("mergeTraceEffects", () => {
         name: "other-tool",
         ...(kind === "mutated" ? { mutated: [{ path: "/h/claimed" }] } : { deleted: [{ path: "/h/claimed" }] }),
       });
-      const result = mergeTraceEffects(record(), effects({ owned: [{ path: "/h/claimed", kind: "file" }] }), [other]);
+      const result = mergeTraceEffects(record(), effects({ owned: [{ path: "/h/claimed", kind: "file" }] }), otherClaims([other], record()));
       expect(result.skipped).toEqual([{ path: "/h/claimed", reason: "claimed-by-other" }]);
     }
   });
@@ -214,9 +247,11 @@ describe("mergeTraceEffects", () => {
         owned: [{ path: "/h/Shared", kind: "file", installedHash: h("o") }],
       });
     const traced = (caseSensitive: boolean, otherCaseSensitive: boolean) =>
-      mergeTraceEffects(record({ caseSensitive }), effects({ owned: [{ path: "/h/shared", kind: "file" }] }), [
-        other(otherCaseSensitive),
-      ]);
+      mergeTraceEffects(
+        record({ caseSensitive }),
+        effects({ owned: [{ path: "/h/shared", kind: "file" }] }),
+        otherClaims([other(otherCaseSensitive)], record({ caseSensitive })),
+      );
 
     // Both records are case-sensitive: two spellings are two files.
     const bothSensitive = traced(true, true);
@@ -240,7 +275,7 @@ describe("mergeTraceEffects", () => {
           { path: "/h/a", kind: "file", installedHash: h("a") },
         ],
       }),
-      [target],
+      otherClaims([target], target),
     );
 
     expect(result.added.owned).toHaveLength(1);
@@ -256,7 +291,7 @@ describe("mergeTraceEffects", () => {
         mutated: [{ path: "/h/b" }, { path: "/h/c" }],
         deleted: [{ path: "/h/b" }],
       }),
-      [target],
+      otherClaims([target], target),
     );
 
     // `/h/b` is added as a mutation, so the later deletion of it is a duplicate, not a new claim.

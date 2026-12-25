@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { formatTraceObservations, traceObservations, validTraceObservations } from "./trace-observations";
 import type { NormalizedEffects } from "./normalize";
 import type { RecordV3 } from "../../types";
+import { otherClaims } from "../claims";
 
 const record: RecordV3 = {
   id: "fixture",
@@ -26,7 +27,7 @@ test("trace reporting caps entries without truncating exact names or altering th
     owned: Array.from({ length: 2000 }, (_, i) => ({ path: `/h/${i}`, kind: "file" as const, installedHash: "a".repeat(64) })),
   };
   const before = JSON.stringify(effects);
-  const report = traceObservations(record, effects, [record]);
+  const report = traceObservations(record, effects, otherClaims([record], record));
   expect(report.entries).toHaveLength(32);
   expect(report.omitted).toBe(1968);
   expect(report.entries[31]?.path).toBe("/h/31");
@@ -45,7 +46,7 @@ test("trace reporting caps serialized UTF-8 bytes and counts oversized names wit
     })),
   };
   effects.owned.unshift({ path: "/" + "é".repeat(4095), kind: "symlink", linkTarget: "target" });
-  const report = traceObservations(record, effects, [record]);
+  const report = traceObservations(record, effects, otherClaims([record], record));
   expect(report.entries.length).toBeGreaterThan(0);
   expect(report.entries.length).toBeLessThan(20);
   expect(report.entries.every((entry) => Buffer.byteLength(entry.path) === 4096 && entry.linkTarget?.length === 4096)).toBe(
@@ -73,7 +74,7 @@ test("window observations describe deletions and symlinks without supplying rest
       ],
       deleted: [{ path: "/h/removed", beforeHash: "c".repeat(64), beforeBlob: "c".repeat(64), mode: 0o600 }],
     },
-    [record],
+    otherClaims([record], record),
   );
   expect(validTraceObservations(report)).toBe(true);
   expect(JSON.stringify(report)).not.toContain("beforeBlob");

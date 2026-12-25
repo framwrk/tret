@@ -7,8 +7,8 @@ import { emitJson, isJsonMode } from "../lib/json-output";
 import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
 import { FileStorage } from "../lib/store";
 import type { RecordV3 } from "../types";
-import { cleanupClaimChecker } from "../lib/delegated-removal";
 import { fail } from "../lib/failure";
+import { otherClaims } from "../lib/claims";
 import { recordTarget } from "../lib/record-target";
 import { resolve } from "node:path";
 import { runStoreOperation } from "../lib/command-operation";
@@ -100,7 +100,7 @@ export async function approve(
       .map((effect) => effectKey(effect.section === "owned", effect.path)),
   );
   const scopedPaths = scopedCandidatePaths(record);
-  const isShared = cleanupClaimChecker(records, record);
+  const isShared = otherClaims(records, record).has;
   const checked = checkCurrent(isShared, scopedPaths, path);
   if (!checked.ok) fail(checked.code, checked.message, EXIT_BLOCKED);
   const current = checked.current;
