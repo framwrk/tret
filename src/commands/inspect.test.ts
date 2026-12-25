@@ -87,11 +87,10 @@ function states(map: Record<string, UninstallVerification>): (path: string) => U
 }
 
 /** A planner that returns a fixed plan, for pinning the report's action mapping. */
-function fixedPlanner(plan: UninstallPlan, seen: { record?: RecordV3; delegatedRoots?: string[] } = {}): UninstallPlanner {
+function fixedPlanner(plan: UninstallPlan, seen: { record?: RecordV3 } = {}): UninstallPlanner {
   return {
-    async plan(target, context) {
+    async plan(target) {
       seen.record = target;
-      seen.delegatedRoots = context?.delegatedRoots;
       return plan;
     },
   };
@@ -280,20 +279,6 @@ describe("buildInspectReport", () => {
     expect(report.requiresSudo).toBe(true);
     expect(report.incomplete).toBe(true);
     expect(report.counts).toEqual({ owned: 0, mutated: 0, deleted: 0, removable: 1, restorable: 1 });
-  });
-
-  test("never tells the planner that a blocked managed root will disappear", async () => {
-    const seen: { delegatedRoots?: string[] } = {};
-    const target = record({
-      managedInstall: { kind: "pi-managed-install", layout: "releases-v1", root: "/home/test/.pi/install" },
-    });
-    await buildInspectReport(target, [target], {
-      planner: fixedPlanner(plan(), seen),
-      inspect: states({}),
-      home: "/home/test",
-      executableExists: () => true,
-    });
-    expect(seen.delegatedRoots).toBeUndefined();
   });
 
   test("managed payloads keep their ancestors non-empty in the JSON plan", async () => {

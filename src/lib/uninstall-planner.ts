@@ -29,7 +29,12 @@ export type UninstallVerification = {
 };
 
 /** Why a path is skipped without changing it. */
-export type UninstallSkipReason = "absent" | "not-owned" | "already-empty" | "not-empty";
+export type UninstallSkipReason =
+  | "absent"
+  /** Only in receipts written by older versions; the planner no longer emits these. */
+  | "not-owned"
+  | "already-empty"
+  | "not-empty";
 
 /** Why a path needs the user's attention instead of being changed. */
 export type UninstallConflictReason =
@@ -50,16 +55,15 @@ export type UninstallConflictReason =
   | "not-empty";
 
 /**
- * Why a recorded change is detect-only: the install altered a pre-existing path but captured no
- * before-image, so uninstall can report the change but never restore or reverse it (D2). These are
- * informational and never block a clean uninstall.
+ * Which recorded change a `detected` action reports. Older versions planned one for a change with no
+ * supported before-state; it is now a `restoration-unavailable` conflict, but receipts already on
+ * disk still hold the action.
  */
 export type UninstallDetectedKind = "mutated" | "deleted";
 
 /**
- * One planned uninstall step: `conflict` is actionable (it blocks completion until resolved or
- * reconsidered in a new plan), while `detected` is informational (a non-restorable change that is
- * reported but never blocks). `remove`, `restore`, and `skip` round out the shapes the planner emits.
+ * One planned uninstall step. A `conflict` blocks completion until it is resolved or reconsidered in
+ * a new plan. `detected` is never planned any more; it stays here because persisted plans contain it.
  */
 export type UninstallAction =
   | { action: "remove"; path: AbsolutePath; kind: OwnedKind; plannedState: UninstallVerification; approval?: CleanupApproval }
@@ -96,9 +100,8 @@ export type UninstallPlan = {
   /** True when any action needs sudo for a root-owned entry (D8). */
   requiresSudo: boolean;
   /**
-   * True when an actionable conflict blocks a fully clean uninstall. Detect-only (`detected`)
-   * changes are reported but never set this: with backups off, a non-restorable mutation or
-   * deletion must not keep a record alive forever (D2).
+   * True when a conflict blocks a fully clean uninstall, including a recorded mutation or deletion
+   * with no supported before-state to restore.
    */
   incomplete: boolean;
 };
@@ -114,24 +117,6 @@ export type UninstallPlanContext = {
    * fingerprints still block, and force never overrides a later state change.
    */
   force?: boolean;
-  /** Reads the current state of a path; defaults to disk once the planner is implemented. */
-  inspect?: (path: AbsolutePath) => UninstallVerification;
-  /** Lists a directory's direct children; defaults to disk. Used to prove an owned directory is empty. */
-  list?: (path: AbsolutePath) => AbsolutePath[];
-  /**
-   * Managed-install roots whose whole subtree is delegated to a recursive removal (see
-   * `src/lib/managed-install.ts`). The planner treats each as already gone, so an owned ancestor
-   * directory that only held the root can still be planned for removal instead of being reported
-   * `not-empty` against payload the record deliberately does not own.
-   */
-  delegatedRoots?: AbsolutePath[];
-  /**
-   * Treat a non-empty owned directory as a safe leftover instead of a `not-empty` conflict. Only
-   * forced replacement sets this: the old tool's own files are removed, while another tool's or the
-   * user's files keep the shared directory alive. The directory and its surviving contents are
-   * never touched, and ordinary uninstall keeps the blocking `not-empty` conflict.
-   */
-  skipNonEmptyOwnedDirectories?: boolean;
 };
 
 /**
@@ -167,7 +152,7 @@ export function inspectPath(path: AbsolutePath): UninstallVerification {
 }
 
 /** Lists a directory's direct children by absolute path; a missing or unreadable directory is empty. */
-export function listChildren(path: AbsolutePath): AbsolutePath[] {
+function listChildren(path: AbsolutePath): AbsolutePath[] {
   try {
     return readdirSync(path).map((name) => join(path, name));
   } catch {
@@ -293,18 +278,12 @@ function recordClaimsPath(record: RecordV3, path: AbsolutePath, plannedCaseSensi
  * inspected state so the applier can reject changes made after this plan. It never touches disk.
  */
 export class VerifiedUninstallPlanner implements UninstallPlanner {
-  constructor(
-    private readonly inspect: (path: AbsolutePath) => UninstallVerification = inspectPath,
-    private readonly list: (path: AbsolutePath) => AbsolutePath[] = listChildren,
-    /** Trusted dependency seam for policy unit tests; command callers always use the default. */
-    private readonly eligibility?: (record: RecordV3, section: EffectEvidence["section"], path: string, verification: UninstallVerification) => Promise<UninstallConflictReason | undefined>,
-  ) {}
+  /** `inspect` reads one path's current state, so a report can plan from the inspection it displays. */
+  constructor(private readonly inspect: (path: AbsolutePath) => UninstallVerification = inspectPath) {}
 
   async plan(record: RecordV3, context: UninstallPlanContext = {}): Promise<UninstallPlan> {
-    const inspect = context.inspect ?? this.inspect;
-    const list = context.list ?? this.list;
+    const { inspect } = this;
     const force = context.force ?? false;
-    const skipNonEmptyOwnedDirectories = context.skipNonEmptyOwnedDirectories ?? false;
     const claims = claimedByOthers(context.otherRecords ?? [], record.id);
     const canonicalClaims = cleanupClaimChecker(context.otherRecords ?? [], record, context.home);
     const isShared = (path: AbsolutePath): boolean => sharedClaim(claims, path, record.caseSensitive) || canonicalClaims(path);
@@ -318,13 +297,11 @@ export class VerifiedUninstallPlanner implements UninstallPlanner {
     const beforeHashes = new Map([...record.mutated, ...record.deleted].map((entry) => [entry.path, entry.beforeHash]));
     const getBlob = context.getBlob ?? ((id: string) => new FileStorage({ homeDir: context.home }).getBlob(id));
     const checked = async (action: UninstallAction, section: EffectEvidence["section"], verification: UninstallVerification): Promise<UninstallAction> => {
-      if (action.action !== "remove" && action.action !== "restore" && action.action !== "detected") return action;
+      if (action.action !== "remove" && action.action !== "restore") return action;
       const matching = candidates.get(`${section}\0${action.path}`) ?? [];
       const decision = matching.length === 1 ? evidence.get(matching[0]!.id) : undefined;
       let reason: UninstallConflictReason | undefined;
-      if (this.eligibility) reason = await this.eligibility(record, section, action.path, verification);
-      else if (action.action === "detected") reason = "restoration-unavailable";
-      else if (action.action === "restore" && action.mode !== undefined && (action.mode & 0o7000) !== 0) reason = "restoration-unavailable";
+      if (action.action === "restore" && action.mode !== undefined && (action.mode & 0o7000) !== 0) reason = "restoration-unavailable";
       else if (action.action === "restore" && action.beforeBlob !== undefined && beforeHashes.get(action.path) !== undefined && beforeHashes.get(action.path) !== action.beforeBlob) reason = "restoration-unavailable";
       else if (protectedCleanupPath(action.path, context.home)) reason = "protected-root";
       else if (decision?.authority !== "user-approved" || decision.approval.action !== action.action) reason = "unapproved";
@@ -336,12 +313,10 @@ export class VerifiedUninstallPlanner implements UninstallPlanner {
         } catch { reason = "missing-blob"; }
       }
       if (reason) return { action: "conflict", path: action.path, reason };
-      return action.action !== "detected" && decision?.authority === "user-approved" ? { ...action, approval: decision.approval } : action;
+      return decision?.authority === "user-approved" ? { ...action, approval: decision.approval } : action;
     };
-    // Paths the plan will leave absent: this plan's own removals plus any managed root whose whole
-    // subtree is delegated to a recursive removal, so ancestors of a delegated root are not
-    // mistaken for `not-empty` against payload the record never owned.
-    const gone = new Set<AbsolutePath>(context.delegatedRoots ?? []);
+    // Paths the plan will leave absent.
+    const gone = new Set<AbsolutePath>();
     let requiresSudo = false;
 
     const sudoNeeded = (verification: UninstallVerification): boolean => {
@@ -376,20 +351,11 @@ export class VerifiedUninstallPlanner implements UninstallPlanner {
       }
 
       if (entry.kind === "directory") {
-        this.planDirectory(
-          entry,
-          verification,
-          list,
-          gone,
-          actions,
-          skipNonEmptyOwnedDirectories,
-          sudoNeeded,
-          () => (requiresSudo = true),
-        );
-        const directoryAction = actions.pop()!;
-        const authorized = await checked(directoryAction, "owned", verification);
-        actions.push(authorized);
-        if (authorized.action !== "remove") gone.delete(entry.path);
+        const planned = planDirectory(entry, verification, gone);
+        if (planned.action === "remove" && sudoNeeded(verification)) requiresSudo = true;
+        const action = await checked(planned, "owned", verification);
+        actions.push(action);
+        if (action.action === "remove") gone.add(entry.path);
         continue;
       }
 
@@ -411,8 +377,7 @@ export class VerifiedUninstallPlanner implements UninstallPlanner {
       }
     }
 
-    // Mutations restore only from a before-image that still matches the recorded installed state.
-    // Without a before-image the change is detect-only: report it, never block on it (D2).
+    // Mutations restore only from a supported source while the installed state still matches.
     for (const entry of record.mutated) {
       const verification = inspect(entry.path);
       const action = await checked(planMutation(entry, verification, isShared), "mutated", verification);
@@ -420,8 +385,7 @@ export class VerifiedUninstallPlanner implements UninstallPlanner {
       if (action.action === "restore" && sudoNeeded(verification)) requiresSudo = true;
     }
 
-    // Deletions restore only while the path is still absent; a recreated path is the user's. A
-    // deletion with no before-image is likewise detect-only.
+    // Deletions restore only while the path is still absent; a recreated path is the user's.
     for (const entry of record.deleted) {
       const verification = inspect(entry.path);
       actions.push(await checked(planDeletion(entry, verification, isShared), "deleted", verification));
@@ -434,43 +398,17 @@ export class VerifiedUninstallPlanner implements UninstallPlanner {
       confidence: ownershipConfidence(record.capture.completeness),
       ...(force ? { force: true } : {}),
       requiresSudo,
-      // Only actionable conflicts block; a `detected` (non-restorable) change never does.
       incomplete: actions.some((action) => action.action === "conflict"),
     };
   }
+}
 
-  /** Empties and removes an owned directory only when this plan's removals leave nothing behind. */
-  private planDirectory(
-    entry: OwnedEntry,
-    verification: UninstallVerification,
-    list: (path: AbsolutePath) => AbsolutePath[],
-    gone: Set<AbsolutePath>,
-    actions: UninstallAction[],
-    skipNonEmptyOwnedDirectories: boolean,
-    sudoNeeded: (verification: UninstallVerification) => boolean,
-    markSudo: () => void,
-  ): void {
-    if (verification.kind !== "directory") {
-      actions.push({ action: "conflict", path: entry.path, reason: "diverged" });
-      return;
-    }
-
-    const remaining = list(entry.path).filter((child) => !gone.has(child));
-    if (remaining.length > 0) {
-      // User files (or another record's) survive. Forced replacement may leave the directory as a
-      // non-blocking leftover, but it is never recursively deleted either way.
-      actions.push(
-        skipNonEmptyOwnedDirectories
-          ? { action: "skip", path: entry.path, reason: "not-empty" }
-          : { action: "conflict", path: entry.path, reason: "not-empty" },
-      );
-      return;
-    }
-
-    actions.push({ action: "remove", path: entry.path, kind: "directory", plannedState: snapshotState(verification) });
-    gone.add(entry.path);
-    if (sudoNeeded(verification)) markSudo();
-  }
+/** Plans one owned directory: removed only when this plan's removals leave nothing behind, never recursed. */
+function planDirectory(entry: OwnedEntry, verification: UninstallVerification, gone: ReadonlySet<AbsolutePath>): UninstallAction {
+  if (verification.kind !== "directory") return { action: "conflict", path: entry.path, reason: "diverged" };
+  if (listChildren(entry.path).some((child) => !gone.has(child)))
+    return { action: "conflict", path: entry.path, reason: "not-empty" };
+  return { action: "remove", path: entry.path, kind: "directory", plannedState: snapshotState(verification) };
 }
 
 /** Plans one owned file: force may bypass a known mismatch, but never an unavailable fingerprint. */
@@ -503,9 +441,10 @@ function planSymlink(entry: OwnedEntry, verification: UninstallVerification, for
 
 /**
  * Plans one mutation. Restoration needs a supported source: file before-image bytes, recorded link
- * text, an empty directory's mode, or a mode change on unchanged content. Without one the change is
- * detect-only. The current object must still equal the recorded installed state (a fingerprint for
- * a file, link text for a symlink, the kind for a directory) before uninstall replaces or changes it.
+ * text, an empty directory's mode, or a mode change on unchanged content. Without one the change
+ * needs manual reconciliation. The current object must still equal the recorded installed state (a
+ * fingerprint for a file, link text for a symlink, the kind for a directory) before uninstall
+ * replaces or changes it.
  * A directory can only change its mode in place: it is never replaced by another node.
  */
 function planMutation(
@@ -515,13 +454,14 @@ function planMutation(
 ): UninstallAction {
   const { path } = entry;
   if (isShared(path)) return { action: "conflict", path, reason: "shared-owner" };
-  // No supported source: the install's edit is detectable but not reversible (D2).
+  // No supported source: the install's edit was observed but is not reversible.
   const source = mutatedRestoreSource(entry);
-  if (!source) return { action: "detected", path, kind: "mutated" };
+  if (!source) return { action: "conflict", path, reason: "restoration-unavailable" };
   if (!verification.exists) return { action: "conflict", path, reason: "diverged" };
   const mismatch = installedStateMismatch(entry, verification);
   if (mismatch) return { action: "conflict", path, reason: mismatch };
-  if (verification.kind === "directory" && source.kind !== "mode") return { action: "detected", path, kind: "mutated" };
+  if (verification.kind === "directory" && source.kind !== "mode")
+    return { action: "conflict", path, reason: "restoration-unavailable" };
   return {
     action: "restore",
     path,
@@ -555,7 +495,7 @@ function planDeletion(
   if (isShared(path)) return { action: "conflict", path, reason: "shared-owner" };
   // As with a mutation, a deletion without a supported source cannot be reversed.
   const source = deletedRestoreSource(entry);
-  if (!source) return { action: "detected", path, kind: "deleted" };
+  if (!source) return { action: "conflict", path, reason: "restoration-unavailable" };
   if (verification.exists) return { action: "conflict", path, reason: "diverged" };
   return {
     action: "restore",
@@ -596,8 +536,7 @@ export function formatUninstallPlan(
       case "skip":
         return { path: action.path, line: `skip ${action.path} (${action.reason})`, fold: `skipped (${action.reason})` };
       case "detected":
-        // Detect-only: the install changed this path but captured no before-image, so there is no
-        // restore to plan. Say so plainly in both dry-run and apply mode.
+        // Only a plan persisted by an older version holds this action.
         return {
           path: action.path,
           line: action.kind === "deleted"

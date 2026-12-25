@@ -122,16 +122,6 @@ export function writeFileAtomic(path: string, data: Uint8Array | string, mode: n
   writeAtomic(path, data, mode);
 }
 
-/**
- * Like `writeFileAtomic`, but never changes the permissions of directories that already exist:
- * a missing parent is created private, while an existing one keeps its mode. Restoring a user file
- * under `$HOME` or `~/.config` must not tighten a shared directory that every other program uses.
- */
-export function writeFileAtomicPreservingParents(path: string, data: Uint8Array | string, mode: number): void {
-  mkdirSync(dirname(path), { recursive: true, mode: PRIVATE_DIR_MODE });
-  writeAtomic(path, data, mode);
-}
-
 function writeAtomic(path: string, data: Uint8Array | string, mode: number): void {
   const name = basename(temporaryPath(path));
   writeThroughParent(path, name, data, mode, (directory) => directory.replaceFile(name, basename(path)));

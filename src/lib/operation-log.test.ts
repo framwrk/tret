@@ -152,3 +152,33 @@ test("action receipts must describe an ordered prefix through the durable cursor
     expect(log.get(operation.id)?.application).toEqual(operation.application);
   });
 });
+
+test("receipts from older versions keep their detected actions and outcomes readable", async () => {
+  const root = fixture();
+  const log = new OperationLog(root);
+  await withOperationLease(root, async () => {
+    const [changed, gone, dir] = [join(root, "changed"), join(root, "gone"), join(root, "dir")];
+    const application = {
+      plan: {
+        recordId: "fixture",
+        tool: "fixture",
+        actions: [
+          { action: "detected" as const, path: changed, kind: "mutated" as const },
+          { action: "detected" as const, path: gone, kind: "deleted" as const },
+          { action: "skip" as const, path: dir, reason: "not-empty" as const },
+        ],
+        confidence: "observed" as const,
+        requiresSudo: false,
+        incomplete: false,
+      },
+      outcomes: [
+        { path: changed, outcome: "detected" as const, kind: "mutated" as const },
+        { path: gone, outcome: "detected" as const, kind: "deleted" as const },
+        { path: dir, outcome: "skipped" as const, reason: "not-empty" },
+      ],
+      nextAction: 3,
+    };
+    const operation = log.checkpoint(log.begin("uninstall"), { stage: "completed", application });
+    expect(new OperationLog(root).get(operation.id)?.application).toEqual(application);
+  });
+});

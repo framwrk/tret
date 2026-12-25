@@ -1,7 +1,7 @@
 import type { OwnedEntry, RecordV3 } from "../types";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { VerifiedUninstallPlanner } from "./uninstall-planner";
+import { CleanupHome } from "./fixtures/cleanup";
 import { adoptedEntries } from "./adoption";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -101,18 +101,24 @@ describe("adoptedEntries", () => {
     // The user edits one file after adoption; the record still holds the installed fingerprint.
     writeFileSync(edited, "user edit\n");
 
-    const plan = await new VerifiedUninstallPlanner(undefined, undefined, async () => undefined).plan(record);
+    const home = new CleanupHome();
+    try {
+      // Approving the folder approves each owned path in it, including the edited file's current object.
+      const plan = await home.plan(await home.approved(record, [root, "remove"]));
 
-    expect(plan.actions.map((action) => [action.action, action.path])).toEqual([
-      ["remove", nested],
-      ["remove", keep],
-      ["conflict", edited],
-      ["remove", sub],
-      ["conflict", root],
-    ]);
-    expect(plan.actions[2]).toMatchObject({ reason: "modified" });
-    // The folder survives only because the edited file does; it is never recursively deleted.
-    expect(plan.actions[4]).toMatchObject({ reason: "not-empty" });
-    expect(plan.incomplete).toBe(true);
+      expect(plan.actions.map((action) => [action.action, action.path])).toEqual([
+        ["remove", nested],
+        ["remove", keep],
+        ["conflict", edited],
+        ["remove", sub],
+        ["conflict", root],
+      ]);
+      expect(plan.actions[2]).toMatchObject({ reason: "modified" });
+      // The folder survives only because the edited file does; it is never recursively deleted.
+      expect(plan.actions[4]).toMatchObject({ reason: "not-empty" });
+      expect(plan.incomplete).toBe(true);
+    } finally {
+      home.dispose();
+    }
   });
 });
