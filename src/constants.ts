@@ -1,5 +1,3 @@
-import type { GlobScanOptions } from "bun";
-
 // Identity
 
 /** Name Tret uses for itself in help output and prompts. */
@@ -67,14 +65,6 @@ export const OBJECTS_PATH = ".tret/objects";
 
 /** Where each run writes its log file, relative to `$HOME`. */
 export const LOGS_PATH = ".tret/logs";
-
-// Snapshot walk
-
-/**
- * How each directory is scanned: record files and folders, don't follow symlinks, include dot-prefixed entries.
- * The extra roots walked alongside `$HOME` now live in the platform seam (`scopeRoots` in `src/lib/platform`).
- */
-export const SCAN_OPTIONS: GlobScanOptions = { onlyFiles: false, followSymlinks: false, dot: true };
 
 // Skip rules
 // Skipped entries are neither recorded nor descended, so mtime churn inside them can't register as an edit.
