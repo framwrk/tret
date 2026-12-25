@@ -153,11 +153,7 @@ export class OperationLog {
   }
 
   requireReconciled(): void {
-    const unfinished = this.list().filter(
-      (operation) =>
-        !terminal(operation.stage) ||
-        Object.values(operation.application?.native ?? {}).some((receipt) => receipt.step !== "finished"),
-    );
+    const unfinished = this.list().filter(blocksStore);
     if (unfinished.length) throw new OperationRecoveryRequiredError(unfinished.map((operation) => operation.id));
   }
 
@@ -361,6 +357,14 @@ export class OperationLog {
     if (exclusive) writeFileAtomicExclusive(path, text, PRIVATE_FILE_MODE);
     else writeFileAtomic(path, text, PRIVATE_FILE_MODE);
   }
+}
+
+/** An unfinished operation or an unreconciled native cursor refuses every new store mutation. */
+export function blocksStore(operation: DurableOperation): boolean {
+  return (
+    !terminal(operation.stage) ||
+    Object.values(operation.application?.native ?? {}).some((receipt) => receipt.step !== "finished")
+  );
 }
 
 function terminal(stage: OperationStage): boolean {
