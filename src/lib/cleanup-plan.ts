@@ -1,6 +1,6 @@
 import type { UninstallPlan, UninstallPlanner } from "./uninstall-planner";
 import { delegatedRemovalBlocks, delegatedScopes, recordTarget } from "./record-target";
-import { findDelegatedRemovalConflicts, formatDelegatedRemovalConflict } from "./delegated-removal";
+import { findDelegatedRemovalConflicts, formatDelegatedRemovalConflict } from "./claims";
 import type { RecordV3 } from "../types";
 import type { Storage } from "./storage";
 import { VerifiedUninstallPlanner } from "./uninstall-planner";
