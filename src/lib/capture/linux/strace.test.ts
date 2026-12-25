@@ -1,4 +1,4 @@
-import { decodeStraceString, parseStraceOutput, splitArgs } from "./strace";
+import { decodeStraceString, parseStraceOutput, splitArgs, straceTraceSet } from "./strace";
 import { describe, expect, test } from "bun:test";
 
 const T0 = 1700000000.0;
@@ -122,6 +122,55 @@ describe("strace parsing: unsupported syscalls and gaps", () => {
     const result = parseStraceOutput(text);
     expect(result.unsupported).toEqual(["chown", "link", "mmap", "sendfile"]);
     expect(result.records.filter((record) => record.op === "unsupported")).toHaveLength(4);
+  });
+
+  const MAPPING = "memory-mapped file changes are not visible to the journal";
+  const COPY = "kernel-side copy changes are not visible to the journal";
+  const OWNERSHIP = "ownership changes are not represented in a v3 record";
+  const XATTR = "extended-attribute changes are not represented in a v3 record";
+  const TIMESTAMP = "timestamp changes are not represented in a v3 record";
+  const SPECIAL = "special-file creation is not represented in a v3 record";
+  const LINK = "hard links are not represented in a v3 record";
+  const ASYNC = "asynchronous I/O effects cannot be reconstructed from syscall arguments";
+  const PRIVILEGE = "a privilege transition may change tracing coverage";
+  const NAMESPACE = "a filesystem namespace or mount transition makes path attribution uncertain";
+  const LOSSES: Record<string, string[]> = {
+    [MAPPING]: ["mmap", "mmap2", "msync"],
+    [COPY]: ["sendfile", "sendfile64", "copy_file_range", "splice"],
+    [OWNERSHIP]: ["chown", "lchown", "fchown", "fchownat"],
+    [XATTR]: ["setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr"],
+    [TIMESTAMP]: ["utimensat", "utimensat_time64", "utime", "utimes", "futimesat"],
+    [SPECIAL]: ["mknod", "mknodat"],
+    [LINK]: ["link", "linkat"],
+    [ASYNC]: ["io_uring_setup", "io_uring_enter"],
+    [PRIVILEGE]: ["setuid", "setgid", "setreuid", "setregid", "setresuid", "setresgid", "setfsuid", "setfsgid", "setgroups"],
+    [NAMESPACE]: ["setns", "chroot", "pivot_root", "mount", "umount2"],
+    "syscall is not represented in the journal": ["fallocate"],
+  };
+  const requested = straceTraceSet().split(",").map((name) => name.replace(/^\?/, ""));
+  // Arguments that satisfy the one conditional loss, a shared writable file mapping.
+  const call = (name: string, ret: string) => line(1, 1, `${name}(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, 3</home/f>, 0) = ${ret}`);
+
+  test.each(Object.entries(LOSSES))("%s", (reason, names) => {
+    for (const name of names) {
+      expect(requested).toContain(name);
+      const result = parseStraceOutput(call(name, "0"));
+      expect(result.unsupported).toEqual([name]);
+      expect(result.records.filter((record) => record.op === "unsupported")).toEqual([expect.objectContaining({ syscall: name, reason })]);
+      expect(parseStraceOutput(call(name, "-1 EPERM (Operation not permitted)")).unsupported).toEqual([]);
+    }
+  });
+
+  test("no other requested syscall is a loss, and a name that is never requested is ignored", () => {
+    const losses = Object.values(LOSSES).flat();
+    expect(new Set(requested).size).toBe(requested.length);
+    for (const name of requested.filter((name) => !losses.includes(name)))
+      expect(parseStraceOutput(call(name, "0")).unsupported).toEqual([]);
+    for (const name of ["mkfifo", "mkfifoat", "constructor", "toString"]) {
+      expect(requested).not.toContain(name);
+      const result = parseStraceOutput(call(name, "0"));
+      expect([result.records, result.unsupported, result.diagnostics]).toEqual([[], [], []]);
+    }
   });
 
   test("an unfinished syscall is joined with its resumed tail", () => {

@@ -1,7 +1,8 @@
-import { STRACE_TRACE_SET, StraceTracer, straceTraceSet, unrecognizedStraceSyscalls } from "./tracer";
+import { StraceTracer, unrecognizedStraceSyscalls } from "./tracer";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { straceTraceSet } from "./strace";
 import { tmpdir } from "node:os";
 
 const roots: string[] = [];
@@ -29,11 +30,25 @@ test("the probe reports fchmodat2 only when strace rejects it as an unknown syst
 });
 
 test("the trace set drops only the omitted names", () => {
-  expect(straceTraceSet()).toBe(STRACE_TRACE_SET);
   const calls = straceTraceSet(["fchmodat2"]).split(",");
   expect(calls).not.toContain("fchmodat2");
   expect(calls).toContain("fchmodat");
-  expect(calls.length).toBe(STRACE_TRACE_SET.split(",").length - 1);
+  expect(calls.length).toBe(straceTraceSet().split(",").length - 1);
+});
+
+test("names missing on some architectures are requested so strace can skip them, without a probe or a loss", () => {
+  const legacy = ["utime", "utimes", "futimesat", "utimensat_time64", "mmap2", "sendfile64"];
+  const calls = straceTraceSet().split(",");
+  expect(calls.filter((name) => name.startsWith("?")).sort()).toEqual(legacy.map((name) => `?${name}`).sort());
+  // A strace that knows none of them, as on an architecture without these calls.
+  const rejectsLegacy = fakeStrace(`for name in ${legacy.join(" ")}; do
+  case ",\${2#trace=}," in *",$name,"*) echo "strace: invalid system call '$name'" >&2; exit 1;; esac
+done`.replaceAll("\\$", "$"));
+  expect(Bun.spawnSync([rejectsLegacy.path, "-e", "trace=open,utime"]).exitCode).toBe(1);
+  expect(Bun.spawnSync([rejectsLegacy.path, "-e", `trace=${straceTraceSet()}`]).exitCode).toBe(0);
+  const omittedSyscalls = unrecognizedStraceSyscalls(rejectsLegacy.path);
+  expect(omittedSyscalls).toEqual([]);
+  expect(new StraceTracer({ pid: process.pid, roots: ["/scope"] }, { omittedSyscalls }).losses()).toEqual([]);
 });
 
 test("an omitted syscall stays out of the strace arguments and is reported as a capture loss", async () => {
