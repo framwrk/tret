@@ -8,14 +8,13 @@
 // records this window's coverage next to it.
 
 import type { AbsolutePath, CaptureSegment, DeletedEntry, MutatedEntry, OwnedEntry, RecordV3 } from "../types";
-import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_USAGE, VERSION } from "../constants";
+import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE, VERSION } from "../constants";
 import { captureBackendFor, heuristicCaptureBackendFor } from "../lib/capture/current";
 import { claimedByOthers, sharedClaim } from "../lib/uninstall-planner";
 import { collapseOwned, recordedKindNeedsAttention, summarizeKinds } from "../lib/owned-tree";
 import { confirm, log } from "../lib/utilities";
 import { currentPlatform, processPrivilege } from "../lib/platform";
 import { emitJson, isJsonMode } from "../lib/json-output";
-import { formatSelectionCandidates, selectRecord } from "../lib/record-selection";
 import { formatTraceObservations, traceObservations } from "../lib/capture/trace-observations";
 import { heuristicFallbackRoots, runCaptureFallback } from "../lib/capture/fallback";
 import { BeforeExecutionError } from "../lib/session";
@@ -25,13 +24,14 @@ import { CaptureConsentError } from "../lib/capture/preflight";
 import { DEFAULT_BACKUP_POLICY } from "../lib/store";
 import { FileStorage } from "../lib/store";
 import type { NormalizedEffects } from "../lib/capture/normalize";
+import type { RecordSession } from "../lib/record-session";
 import { fail } from "../lib/failure";
 import { installObservationRoots } from "../lib/platform/roots";
 import { normalizationDetails } from "../lib/capture/diagnostics";
 import { normalizeJournal } from "../lib/journal/normalize";
 import { prepareCapture } from "../lib/capture/preflight";
 import { runProgram } from "../lib/installer";
-import { runStoreOperation } from "../lib/command-operation";
+import { withRecord } from "../lib/record-session";
 import { withTracedEvidence } from "../lib/records-v4";
 
 /** Why a path the trace saw was not merged into the record. */
@@ -153,25 +153,10 @@ export async function trace(
     fail("trace-usage", "trace requires a tool name or record id: tret trace <tool>", EXIT_USAGE);
   }
 
-  const storage = options.storage ?? new FileStorage();
-  if (storage instanceof FileStorage && !storage.inOperation) return runStoreOperation(storage, () => trace(selector, yes, options));
-  let records: RecordV3[];
-  try {
-    records = await storage.loadRecords();
-  } catch (error) {
-    fail("trace-records", `could not read the install records: ${message(error)}`);
-  }
+  return withRecord("trace", selector, (session) => traceRecord(session, yes, options), { storage: options.storage });
+}
 
-  const selection = selectRecord(records, selector);
-  if (!selection.ok) {
-    if (selection.reason === "ambiguous") {
-      for (const candidate of formatSelectionCandidates(selection)) log(`\t${candidate}`);
-      fail("trace-ambiguous", selection.message, EXIT_AMBIGUOUS);
-    }
-    fail("trace-not-found", selection.message, EXIT_NOT_FOUND);
-  }
-
-  const record = selection.record;
+async function traceRecord({ storage, records, record }: RecordSession, yes: boolean, options: TraceOptions): Promise<void> {
   if (record.executable === "") {
     fail("trace-executable", `${record.name} has no tracked executable to run`, EXIT_USAGE);
   }

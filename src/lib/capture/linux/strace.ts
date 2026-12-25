@@ -17,7 +17,7 @@ import type { AbsolutePath } from "../../../types";
  * - Unknown fds in `write`-family calls become a diagnostic (the fd map is reset when strace cannot
  *   report an `open` we parsed, for example a write inherited across a `fork` we did not trace).
  * - Syscalls that can change content or metadata in a way the journal cannot represent (`mmap`
- *   `PROT_WRITE`, `sendfile`, `copy_file_range`, `fallocate`, xattr, chown, hard links) are reported
+ *   `PROT_WRITE`, `sendfile`, `copy_file_range`, `fallocate`, xattr, chown, timestamps, hard links) are reported
  *   as `unsupported` so completeness is lowered rather than overstated.
  */
 
@@ -94,52 +94,44 @@ export class StraceStreamParser {
   }
 }
 
-/** Syscalls that are relevant to the journal, mapped to how they should be interpreted. */
-const UNSUPPORTED_SYSCALLS = new Set([
-  "mmap",
-  "mmap2",
-  "msync",
-  "sendfile",
-  "sendfile64",
-  "copy_file_range",
-  "splice",
-  "io_uring_setup",
-  "io_uring_enter",
-  "setuid",
-  "setgid",
-  "setreuid",
-  "setregid",
-  "setresuid",
-  "setresgid",
-  "setfsuid",
-  "setfsgid",
-  "setgroups",
-  "setns",
-  "chroot",
-  "pivot_root",
-  "mount",
-  "umount2",
-  "fallocate",
-  "chown",
-  "lchown",
-  "fchown",
-  "fchownat",
-  "setxattr",
-  "lsetxattr",
-  "fsetxattr",
-  "removexattr",
-  "lremovexattr",
-  "fremovexattr",
-  "mknod",
-  "mknodat",
-  "mkfifo",
-  "mkfifoat",
-  "link",
-  "linkat",
-  "utimensat",
-  "utime",
-  "utimes",
-]);
+/** One finished syscall, as a table entry receives it. */
+type FinishedCall = { at: number; pid: number | undefined; syscall: string; args: string[]; ret: string };
+
+/**
+ * What the capture knows about one syscall. An entry is both the request to strace and the
+ * interpretation of its lines, so neither can exist without the other. Every entry reports a coverage
+ * loss, applies an observation, or does both.
+ */
+type SyscallEntry = {
+  /**
+   * How strace may refuse the name, which would otherwise abort the whole `-e trace=` set:
+   * - omitted: every supported strace knows it, on every architecture.
+   * - `probe`: newer than some supported strace releases. The running kernel may still have it, so the
+   *   tracer probes the installed strace and reports a refused name as a capture loss.
+   * - `if-known`: exists only on some architectures, and is older than every supported strace. A
+   *   strace that does not know it runs where no traced program can call it, so there is no loss.
+   */
+  availability?: "probe" | "if-known";
+} & (
+  | { loss: string; lossWhen?: (args: string[]) => boolean; apply?: ApplyCall }
+  | { loss?: undefined; apply: ApplyCall; appliesOnFailure?: true }
+);
+type ApplyCall = (parser: StraceParser, call: FinishedCall) => void;
+
+/** Why a successful call lowers coverage: it may have changed something the journal cannot see. */
+const LOSS = {
+  mapping: "memory-mapped file changes are not visible to the journal",
+  kernelCopy: "kernel-side copy changes are not visible to the journal",
+  ownership: "ownership changes are not represented in a v3 record",
+  asyncIo: "asynchronous I/O effects cannot be reconstructed from syscall arguments",
+  privilege: "a privilege transition may change tracing coverage",
+  namespace: "a filesystem namespace or mount transition makes path attribution uncertain",
+  xattr: "extended-attribute changes are not represented in a v3 record",
+  specialFile: "special-file creation is not represented in a v3 record",
+  hardLink: "hard links are not represented in a v3 record",
+  timestamp: "timestamp changes are not represented in a v3 record",
+  other: "syscall is not represented in the journal",
+} as const;
 
 type Descriptor = { kind: "named" | "path-only" | "unnamed"; path?: AbsolutePath; closeOnExec: boolean };
 type ProcessState = { fds: Map<number, Descriptor>; cwd: { path?: AbsolutePath; unknownNamespace?: boolean } };
@@ -147,6 +139,137 @@ type ProcessState = { fds: Map<number, Descriptor>; cwd: { path?: AbsolutePath; 
 type Pending = { at: number; pid?: number; syscall: string; args: string };
 
 class StraceParser {
+  /**
+   * Every syscall the capture knows. {@link straceTraceSet} requests exactly these names and
+   * `handleCall` interprets exactly these names; add or remove a syscall here and nowhere else.
+   *
+   * Only genuine syscall names belong here. A libc wrapper such as `mkfifo` is not one: FIFO creation
+   * arrives as `mknod` or `mknodat`. `linux.smoke.test.ts` runs the set through a real strace.
+   */
+  static readonly syscalls: Readonly<Record<string, SyscallEntry>> = {
+    // Process state: working directory, descriptor table, inheritance.
+    chdir: { apply: (p, { pid, args }) => p.setCwd(pid, p.resolvePath(args[0], pid, true)) },
+    fchdir: { apply: (p, { pid, args }) => p.changeDirectoryTo(pid, args[0]) },
+    fork: { apply: (p, call) => p.inheritProcess(call) },
+    vfork: { apply: (p, call) => p.inheritProcess(call) },
+    clone: { apply: (p, call) => p.inheritProcess(call) },
+    clone3: { apply: (p, call) => p.inheritProcess(call) },
+    execve: { apply: (p, { pid }) => p.execProcess(pid) },
+    execveat: { apply: (p, { pid }) => p.execProcess(pid) },
+    unshare: { apply: (p, { pid, args }) => p.handleUnshare(pid, args[0]) },
+    fcntl: { apply: (p, { pid, args, ret }) => p.handleFcntl(pid, args, ret) },
+    // Linux releases the descriptor even when close reports an error.
+    close: { appliesOnFailure: true, apply: (p, { pid, args }) => p.closeDescriptor(pid, args[0]) },
+    close_range: { apply: (p, { pid, args }) => p.handleCloseRange(pid, args) },
+    dup: { apply: (p, call) => p.duplicateDescriptor(call) },
+    dup2: { apply: (p, call) => p.duplicateDescriptor(call) },
+    dup3: { apply: (p, call) => p.duplicateDescriptor(call) },
+
+    // Effects the journal represents.
+    open: { apply: (p, call) => p.handleOpen(call) },
+    openat: { apply: (p, call) => p.handleOpen(call) },
+    openat2: { apply: (p, call) => p.handleOpen(call) },
+    creat: { apply: (p, call) => p.handleOpen(call) },
+    write: { apply: (p, call) => p.handleWrite(call) },
+    pwrite64: { apply: (p, call) => p.handleWrite(call) },
+    writev: { apply: (p, call) => p.handleWrite(call) },
+    pwritev: { apply: (p, call) => p.handleWrite(call) },
+    pwritev2: { apply: (p, call) => p.handleWrite(call) },
+    truncate: { apply: (p, { at, pid, args }) => p.emitWrite(at, pid, p.resolvePath(args[0], pid)) },
+    ftruncate: { apply: (p, { at, pid, args }) => p.emitWrite(at, pid, p.resolveFd(pid, args[0])) },
+    rename: {
+      apply: (p, { at, pid, args }) => p.emitRename(at, pid, p.resolvePath(args[0], pid, true), p.resolvePath(args[1], pid, true)),
+    },
+    renameat: {
+      apply: (p, { at, pid, args }) =>
+        p.emitRename(at, pid, p.resolvePathAt(args[0], args[1], pid, true), p.resolvePathAt(args[2], args[3], pid, true)),
+    },
+    renameat2: {
+      apply: (p, { at, pid, args }) =>
+        p.emitRename(at, pid, p.resolvePathAt(args[0], args[1], pid, true), p.resolvePathAt(args[2], args[3], pid, true), args[4]),
+    },
+    unlink: { apply: (p, { at, pid, args }) => p.emitUnlink(at, pid, p.resolvePath(args[0], pid)) },
+    unlinkat: {
+      apply: (p, { at, pid, args }) => {
+        const path = p.resolvePathAt(args[0], args[1], pid);
+        if ((args[2] ?? "0").includes("AT_REMOVEDIR")) p.emitRmdir(at, pid, path);
+        else p.emitUnlink(at, pid, path);
+      },
+    },
+    chmod: { apply: (p, { at, pid, args }) => p.emitChmod(at, pid, p.resolvePath(args[0], pid), args[1]) },
+    fchmod: { apply: (p, { at, pid, args }) => p.emitChmod(at, pid, p.resolveFd(pid, args[0]), args[1]) },
+    fchmodat: { apply: (p, { at, pid, args }) => p.emitChmod(at, pid, p.resolvePathAt(args[0], args[1], pid), args[2]) },
+    // Arrived in strace 6.5 (Linux 6.6); Debian 12 ships strace 6.1 and Ubuntu 22.04 ships 5.16.
+    fchmodat2: {
+      availability: "probe",
+      apply: (p, { at, pid, args }) => p.emitChmod(at, pid, p.resolvePathAt(args[0], args[1], pid), args[2]),
+    },
+    symlink: { apply: (p, { at, pid, args }) => p.emitSymlink(at, pid, p.resolvePath(args[1], pid), decodeLinkTarget(args[0])) },
+    symlinkat: {
+      apply: (p, { at, pid, args }) => p.emitSymlink(at, pid, p.resolvePathAt(args[1], args[2], pid), decodeLinkTarget(args[0])),
+    },
+    mkdir: { apply: (p, { at, pid, args }) => p.emitMkdir(at, pid, p.resolvePath(args[0], pid), args[1]) },
+    mkdirat: { apply: (p, { at, pid, args }) => p.emitMkdir(at, pid, p.resolvePathAt(args[0], args[1], pid), args[2]) },
+    rmdir: { apply: (p, { at, pid, args }) => p.emitRmdir(at, pid, p.resolvePath(args[0], pid)) },
+
+    // Coverage losses. The shared inode of a hard link stays a gap, but its new name is evidence of a creation.
+    link: {
+      loss: LOSS.hardLink,
+      apply: (p, { at, pid, args }) => p.emitLink(at, pid, p.resolvePath(args[0], pid, true), p.resolvePath(args[1], pid, true)),
+    },
+    linkat: {
+      loss: LOSS.hardLink,
+      apply: (p, { at, pid, args }) => {
+        if (args[4]?.trim() !== "0") return;
+        p.emitLink(at, pid, p.resolvePathAt(args[0], args[1], pid, true), p.resolvePathAt(args[2], args[3], pid, true));
+      },
+    },
+    // A mapping is only a gap when it is shared, writable and file-backed; ordinary anonymous
+    // allocations would otherwise mark almost every process as incomplete.
+    mmap: { loss: LOSS.mapping, lossWhen: isSharedWritableFileMap },
+    mmap2: { availability: "if-known", loss: LOSS.mapping, lossWhen: isSharedWritableFileMap },
+    msync: { loss: LOSS.mapping },
+    sendfile: { loss: LOSS.kernelCopy },
+    sendfile64: { availability: "if-known", loss: LOSS.kernelCopy },
+    copy_file_range: { loss: LOSS.kernelCopy },
+    splice: { loss: LOSS.kernelCopy },
+    io_uring_setup: { loss: LOSS.asyncIo },
+    io_uring_enter: { loss: LOSS.asyncIo },
+    fallocate: { loss: LOSS.other },
+    chown: { loss: LOSS.ownership },
+    lchown: { loss: LOSS.ownership },
+    fchown: { loss: LOSS.ownership },
+    fchownat: { loss: LOSS.ownership },
+    setxattr: { loss: LOSS.xattr },
+    lsetxattr: { loss: LOSS.xattr },
+    fsetxattr: { loss: LOSS.xattr },
+    removexattr: { loss: LOSS.xattr },
+    lremovexattr: { loss: LOSS.xattr },
+    fremovexattr: { loss: LOSS.xattr },
+    // 64-bit Arm has only utimensat; x86-64 also has the three older calls.
+    utimensat: { loss: LOSS.timestamp },
+    utimensat_time64: { availability: "if-known", loss: LOSS.timestamp },
+    utime: { availability: "if-known", loss: LOSS.timestamp },
+    utimes: { availability: "if-known", loss: LOSS.timestamp },
+    futimesat: { availability: "if-known", loss: LOSS.timestamp },
+    mknod: { loss: LOSS.specialFile },
+    mknodat: { loss: LOSS.specialFile },
+    setuid: { loss: LOSS.privilege },
+    setgid: { loss: LOSS.privilege },
+    setreuid: { loss: LOSS.privilege },
+    setregid: { loss: LOSS.privilege },
+    setresuid: { loss: LOSS.privilege },
+    setresgid: { loss: LOSS.privilege },
+    setfsuid: { loss: LOSS.privilege },
+    setfsgid: { loss: LOSS.privilege },
+    setgroups: { loss: LOSS.privilege },
+    setns: { loss: LOSS.namespace, apply: (p, { pid }) => { p.processState(pid).cwd = { unknownNamespace: true }; } },
+    chroot: { loss: LOSS.namespace, apply: (p, { pid }) => { p.processState(pid).cwd.unknownNamespace = true; } },
+    pivot_root: { loss: LOSS.namespace, apply: (p, { pid }) => { p.processState(pid).cwd.unknownNamespace = true; } },
+    mount: { loss: LOSS.namespace },
+    umount2: { loss: LOSS.namespace },
+  };
+
   private readonly options: ParseStraceOptions;
   private readonly records: TracerRecord[] = [];
   private readonly unsupported = new Set<string>();
@@ -251,155 +374,45 @@ class StraceParser {
 
   private handleCall(at: number, pid: number | undefined, syscall: string, argsBody: string, ret: string): void {
     const args = splitArgs(argsBody);
-    const failed = ret.startsWith("-1") || ret.startsWith("-");
+    const failed = ret.startsWith("-");
     this.processState(pid);
-
-    // `mmap` is only a journal gap when it is a shared, writable, file-backed mapping; ordinary
-    // anonymous allocations would otherwise mark almost every process as incomplete.
-    if (syscall === "mmap" || syscall === "mmap2") {
-      if (!failed && isSharedWritableFileMap(args)) {
-        this.markUnsupported(syscall, undefined);
-        this.emit({ op: "unsupported", at, pid, syscall, reason: unsupportedReason(syscall) });
-      }
-      return;
-    }
-
-    if (UNSUPPORTED_SYSCALLS.has(syscall)) {
-      // A successful unsupported syscall may have changed content the journal cannot see.
-      if (!failed) {
-        if (syscall === "setns") this.processState(pid).cwd = { unknownNamespace: true };
-        if (syscall === "chroot" || syscall === "pivot_root") this.processState(pid).cwd.unknownNamespace = true;
-        this.markUnsupported(syscall, undefined);
-        this.emit({ op: "unsupported", at, pid, syscall, reason: unsupportedReason(syscall) });
-        // The shared inode stays a coverage gap, but the new name itself is evidence of a creation.
-        if (syscall === "link")
-          this.emitLink(at, pid, this.resolvePath(args[0], pid, true), this.resolvePath(args[1], pid, true));
-        else if (syscall === "linkat" && args[4]?.trim() === "0")
-          this.emitLink(at, pid, this.resolvePathAt(args[0], args[1], pid, true), this.resolvePathAt(args[2], args[3], pid, true));
-      }
-      return;
-    }
-
-    switch (syscall) {
-      case "chdir":
-        if (!failed) this.setCwd(pid, this.resolvePath(args[0], pid, true));
-        return;
-      case "fchdir":
-        if (!failed) {
-          const descriptor = this.descriptor(pid, args[0]);
-          this.setCwd(pid, descriptor?.kind === "unnamed" ? undefined : descriptor?.path);
-          if (!this.processState(pid).cwd.path) this.diagnose("fchdir target is unknown");
-        }
-        return;
-      case "fork": case "vfork": case "clone": case "clone3":
-        if (!failed) this.inheritProcess(pid, syscall, args, ret);
-        return;
-      case "execve": case "execveat":
-        if (!failed) {
-          const state = this.processState(pid);
-          this.options.budget?.consume("metadataBytes", state.fds.size * 96 + 256);
-          state.fds = new Map([...state.fds].filter(([, descriptor]) => !descriptor.closeOnExec));
-        }
-        return;
-      case "unshare":
-        if (!failed) this.handleUnshare(pid, args[0]);
-        return;
-      case "close_range":
-        if (!failed) this.handleCloseRange(pid, args);
-        return;
-      case "fcntl":
-        if (!failed) this.handleFcntl(pid, args, ret);
-        return;
-      case "open":
-      case "openat":
-      case "openat2":
-      case "creat":
-        if (!failed) this.handleOpen(at, pid, syscall, args, ret);
-        return;
-      case "write":
-      case "pwrite64":
-      case "writev":
-      case "pwritev":
-      case "pwritev2":
-        if (!failed && Number.parseInt(ret) > 0) this.handleWrite(at, pid, args);
-        return;
-      case "truncate":
-        if (!failed) this.emitWrite(at, pid, this.resolvePath(args[0], pid));
-        return;
-      case "ftruncate":
-        if (!failed) this.emitWrite(at, pid, this.resolveFd(pid, args[0]));
-        return;
-      case "rename":
-        if (!failed) this.emitRename(at, pid, this.resolvePath(args[0], pid, true), this.resolvePath(args[1], pid, true));
-        return;
-      case "renameat":
-        if (!failed)
-          this.emitRename(at, pid, this.resolvePathAt(args[0], args[1], pid, true), this.resolvePathAt(args[2], args[3], pid, true));
-        return;
-      case "renameat2":
-        if (!failed)
-          this.emitRename(at, pid, this.resolvePathAt(args[0], args[1], pid, true), this.resolvePathAt(args[2], args[3], pid, true), args[4]);
-        return;
-      case "unlink":
-        if (!failed) this.emitUnlink(at, pid, this.resolvePath(args[0], pid));
-        return;
-      case "unlinkat": {
-        if (failed) return;
-        const path = this.resolvePathAt(args[0], args[1], pid);
-        const flags = args[2] ?? "0";
-        if (flags.includes("AT_REMOVEDIR")) this.emitRmdir(at, pid, path);
-        else this.emitUnlink(at, pid, path);
-        return;
-      }
-      case "chmod":
-        if (!failed) this.emitChmod(at, pid, this.resolvePath(args[0], pid), args[1]);
-        return;
-      case "fchmod":
-        if (!failed) this.emitChmod(at, pid, this.resolveFd(pid, args[0]), args[1]);
-        return;
-      case "fchmodat":
-      case "fchmodat2":
-        if (!failed) this.emitChmod(at, pid, this.resolvePathAt(args[0], args[1], pid), args[2]);
-        return;
-      case "symlink":
-        if (!failed) this.emitSymlink(at, pid, this.resolvePath(args[1], pid), decodeLinkTarget(args[0]));
-        return;
-      case "symlinkat":
-        if (!failed) this.emitSymlink(at, pid, this.resolvePathAt(args[1], args[2], pid), decodeLinkTarget(args[0]));
-        return;
-      case "mkdir":
-        if (!failed) this.emitMkdir(at, pid, this.resolvePath(args[0], pid), args[1]);
-        return;
-      case "mkdirat":
-        if (!failed) this.emitMkdir(at, pid, this.resolvePathAt(args[0], args[1], pid), args[2]);
-        return;
-      case "rmdir":
-        if (!failed) this.emitRmdir(at, pid, this.resolvePath(args[0], pid));
-        return;
-      case "close": {
-        const pidMap = this.processes.get(pidKey(pid))?.fds;
-        const fd = fdNumber(args[0]);
-        if (pidMap && fd !== undefined) pidMap.delete(fd);
-        return;
-      }
-      case "dup":
-      case "dup2":
-      case "dup3": {
-        if (failed) return;
-        const to = fdNumber(ret);
-        if (to === undefined) return;
-        const source = this.descriptor(pid, args[0]);
-        if (syscall === "dup2" && fdNumber(args[0]) === to) return;
-        this.fdMap(pid).delete(to);
-        if (source) this.fdMap(pid).set(to, { ...source, closeOnExec: syscall === "dup3" && /O_CLOEXEC|0x80000|524288/.test(args[2] ?? "") });
-        return;
-      }
-      default:
-        return;
-    }
+    if (!Object.hasOwn(StraceParser.syscalls, syscall)) return;
+    const entry = StraceParser.syscalls[syscall]!;
+    if (entry.loss !== undefined) {
+      if (failed || entry.lossWhen?.(args) === false) return;
+      this.markUnsupported(syscall, undefined);
+      this.emit({ op: "unsupported", at, pid, syscall, reason: entry.loss });
+    } else if (failed && !entry.appliesOnFailure) return;
+    entry.apply?.(this, { at, pid, syscall, args, ret });
   }
 
-  private handleOpen(at: number, pid: number | undefined, syscall: string, args: string[], ret: string): void {
+  private changeDirectoryTo(pid: number | undefined, rawFd: string | undefined): void {
+    const descriptor = this.descriptor(pid, rawFd);
+    this.setCwd(pid, descriptor?.kind === "unnamed" ? undefined : descriptor?.path);
+    if (!this.processState(pid).cwd.path) this.diagnose("fchdir target is unknown");
+  }
+
+  private execProcess(pid: number | undefined): void {
+    const state = this.processState(pid);
+    this.options.budget?.consume("metadataBytes", state.fds.size * 96 + 256);
+    state.fds = new Map([...state.fds].filter(([, descriptor]) => !descriptor.closeOnExec));
+  }
+
+  private closeDescriptor(pid: number | undefined, rawFd: string | undefined): void {
+    const fd = fdNumber(rawFd);
+    if (fd !== undefined) this.fdMap(pid).delete(fd);
+  }
+
+  private duplicateDescriptor({ pid, syscall, args, ret }: FinishedCall): void {
+    const to = fdNumber(ret);
+    if (to === undefined) return;
+    const source = this.descriptor(pid, args[0]);
+    if (syscall === "dup2" && fdNumber(args[0]) === to) return;
+    this.fdMap(pid).delete(to);
+    if (source) this.fdMap(pid).set(to, { ...source, closeOnExec: syscall === "dup3" && /O_CLOEXEC|0x80000|524288/.test(args[2] ?? "") });
+  }
+
+  private handleOpen({ at, pid, syscall, args, ret }: FinishedCall): void {
     let path: AbsolutePath | undefined;
     let flags: string;
     if (syscall === "creat") {
@@ -451,9 +464,8 @@ class StraceParser {
     });
   }
 
-  private handleWrite(at: number, pid: number | undefined, args: string[]): void {
-    const path = this.resolveFd(pid, args[0]);
-    this.emitWrite(at, pid, path);
+  private handleWrite({ at, pid, args, ret }: FinishedCall): void {
+    if (Number.parseInt(ret) > 0) this.emitWrite(at, pid, this.resolveFd(pid, args[0]));
   }
 
   /**
@@ -566,7 +578,7 @@ class StraceParser {
     return descriptor?.kind === "named" ? descriptor.path : undefined;
   }
 
-  private inheritProcess(pid: number | undefined, syscall: string, args: string[], ret: string): void {
+  private inheritProcess({ pid, syscall, args, ret }: FinishedCall): void {
     const child = fdNumber(ret);
     if (child === undefined || child <= 0) return;
     const key = pidKey(child);
@@ -707,6 +719,24 @@ class StraceParser {
     return undefined;
   }
 }
+
+// --- trace request -------------------------------------------------------------------------------
+
+/**
+ * The `-e trace=` value that requests every syscall the parser interprets, without `omitted` names.
+ * strace skips an unknown name written `?name` instead of rejecting the set.
+ */
+export function straceTraceSet(omitted: readonly string[] = []): string {
+  return Object.entries(StraceParser.syscalls)
+    .filter(([name]) => !omitted.includes(name))
+    .map(([name, entry]) => (entry.availability === "if-known" ? `?${name}` : name))
+    .join(",");
+}
+
+/** Names an installed strace may be too old to know; omitting one is a capture loss. */
+export const PROBED_SYSCALLS: readonly string[] = Object.entries(StraceParser.syscalls)
+  .filter(([, entry]) => entry.availability === "probe")
+  .map(([name]) => name);
 
 // --- line parsing helpers -----------------------------------------------------------------------
 
@@ -1022,26 +1052,4 @@ function joinPath(base: string, relative: string): AbsolutePath {
   const left = base.endsWith("/") ? base.slice(0, -1) : base;
   const right = relative.startsWith("/") ? relative.slice(1) : relative;
   return `${left}/${right}`;
-}
-
-function unsupportedReason(syscall: string): string {
-  if (syscall === "mmap" || syscall === "mmap2" || syscall === "msync") {
-    return "memory-mapped file changes are not visible to the journal";
-  }
-  if (syscall === "sendfile" || syscall === "sendfile64" || syscall === "copy_file_range" || syscall === "splice") {
-    return "kernel-side copy changes are not visible to the journal";
-  }
-  if (syscall.startsWith("chown") || syscall.startsWith("lchown") || syscall.startsWith("fchown")) {
-    return "ownership changes are not represented in a v3 record";
-  }
-  if (syscall.startsWith("io_uring_")) return "asynchronous I/O effects cannot be reconstructed from syscall arguments";
-  if (/^(?:set(?:fs|res|re)?[ug]id|setgroups)$/.test(syscall)) return "a privilege transition may change tracing coverage";
-  if (["setns", "chroot", "pivot_root", "mount", "umount2"].includes(syscall))
-    return "a filesystem namespace or mount transition makes path attribution uncertain";
-  if (syscall.includes("xattr")) return "extended-attribute changes are not represented in a v3 record";
-  if (syscall.startsWith("mknod") || syscall.startsWith("mkfifo"))
-    return "special-file creation is not represented in a v3 record";
-  if (syscall.startsWith("link")) return "hard links are not represented in a v3 record";
-  if (syscall.startsWith("utime")) return "timestamp changes are not represented in a v3 record";
-  return "syscall is not represented in the journal";
 }
