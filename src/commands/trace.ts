@@ -10,7 +10,6 @@
 import type { AbsolutePath, CaptureSegment, DeletedEntry, MutatedEntry, OwnedEntry, RecordV3 } from "../types";
 import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_USAGE, VERSION } from "../constants";
 import { captureBackendFor, heuristicCaptureBackendFor } from "../lib/capture/current";
-import { claimedByOthers, sharedClaim } from "../lib/uninstall-planner";
 import { collapseOwned, recordedKindNeedsAttention, summarizeKinds } from "../lib/owned-tree";
 import { confirm, log } from "../lib/utilities";
 import { currentPlatform, processPrivilege } from "../lib/platform";
@@ -25,10 +24,12 @@ import { CaptureConsentError } from "../lib/capture/preflight";
 import { DEFAULT_BACKUP_POLICY } from "../lib/store";
 import { FileStorage } from "../lib/store";
 import type { NormalizedEffects } from "../lib/capture/normalize";
+import type { OtherClaims } from "../lib/claims";
 import { fail } from "../lib/failure";
 import { installObservationRoots } from "../lib/platform/roots";
 import { normalizationDetails } from "../lib/capture/diagnostics";
 import { normalizeJournal } from "../lib/journal/normalize";
+import { otherClaims } from "../lib/claims";
 import { prepareCapture } from "../lib/capture/preflight";
 import { runProgram } from "../lib/installer";
 import { runStoreOperation } from "../lib/command-operation";
@@ -61,17 +62,17 @@ export type TraceMergeResult = {
  * Merges one trace's normalized effects into `record`, without taking ownership of a path another
  * record already claims. A path the record already tracks — as owned, mutated, or deleted — is left
  * as it is: the install's original evidence is more specific than a later trace. A path another
- * record claims is skipped and reported rather than silently added. No disk state changes here.
+ * record claims is skipped and reported rather than silently added. Pass the same `claims` to
+ * `traceObservations` so both agree on every path. No disk state changes here.
  */
 export function mergeTraceEffects(
   record: RecordV3,
   effects: NormalizedEffects,
-  records: RecordV3[],
+  claims: OtherClaims,
 ): TraceMergeResult {
   const ownedPaths = new Set(record.owned.map((entry) => entry.path));
   const mutatedPaths = new Set(record.mutated.map((entry) => entry.path));
   const deletedPaths = new Set(record.deleted.map((entry) => entry.path));
-  const claims = claimedByOthers(records, record.id);
 
   const added: TraceAdded = { owned: [], mutated: [], deleted: [] };
   const skipped: TraceSkip[] = [];
@@ -81,7 +82,7 @@ export function mergeTraceEffects(
       skipped.push({ path: entry.path, reason: "already-tracked" });
       continue;
     }
-    if (sharedClaim(claims, entry.path, record.caseSensitive)) {
+    if (claims.has(entry.path)) {
       skipped.push({ path: entry.path, reason: "claimed-by-other" });
       continue;
     }
@@ -94,7 +95,7 @@ export function mergeTraceEffects(
       skipped.push({ path: entry.path, reason: "already-tracked" });
       continue;
     }
-    if (sharedClaim(claims, entry.path, record.caseSensitive)) {
+    if (claims.has(entry.path)) {
       skipped.push({ path: entry.path, reason: "claimed-by-other" });
       continue;
     }
@@ -107,7 +108,7 @@ export function mergeTraceEffects(
       skipped.push({ path: entry.path, reason: "already-tracked" });
       continue;
     }
-    if (sharedClaim(claims, entry.path, record.caseSensitive)) {
+    if (claims.has(entry.path)) {
       skipped.push({ path: entry.path, reason: "claimed-by-other" });
       continue;
     }
@@ -266,8 +267,9 @@ export async function trace(
     availableBeforeImages: new Set(window.journal.beforeImages?.keys() ?? []),
   });
 
-  const merged = mergeTraceEffects(record, effects, records);
-  const observations = traceObservations(record, effects, records);
+  const claims = otherClaims(records, record, storage.homeDir);
+  const merged = mergeTraceEffects(record, effects, claims);
+  const observations = traceObservations(record, effects, claims);
   const segment: CaptureSegment = {
     ...window.coverage.segment,
     backend: window.coverage.backend,

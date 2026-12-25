@@ -239,7 +239,7 @@ the report and omitted count; human output labels fingerprints as window facts.
 The operation retains its bounded raw journal until explicit evidence disposal,
 including observations skipped by claim merging or omitted from this report.
 Interrupted recovery recomputes the report against the trace's prior record,
-preserves shared claims and never reruns the tool. Older records may lack the
+preserves shared claims as they stand when it runs and never reruns the tool. Older records may lack the
 optional report; it carries no authority or additional blob pins.
 
 ## Revalidation and shared claims
@@ -276,6 +276,28 @@ payload inventory, package lifecycle adapter, or automatic delegated recovery.
 `--force` can permit a known content/link mismatch already present in a preview.
 It cannot override another record's claim, including shell-config claims, or a
 change between planning and applying. Resolve shared claims with `unclaim`.
+
+One rule decides whether another record claims a path. Trace, interrupted recovery,
+approval, planning and `unclaim` all use it. Another record claims a path when:
+
+- it records the same path as owned, mutated, deleted or its executable;
+- the path is inside its managed install root or managed package scope;
+- the path is a directory holding something it claims; or
+- it records another name for the object now at that path, such as a hard link.
+
+An owned directory does not by itself claim unrecorded paths inside it.
+Spellings that differ only by case match when either record's filesystem is
+case-insensitive. Recorded spellings always count, even when the path is absent.
+Resolving parent aliases and object identity on disk can only add claims. Recovery
+reads the disk as it is when it runs, which may differ from the end of the trace.
+
+A trace skips a claimed path as `claimed-by-other` and keeps it only as a window
+observation. This includes a directory the tool created that holds another record's
+path. `unclaim` drops the selected record's own entry for a path claimed under any of
+these conditions, so it can resolve every `shared-owner` conflict in that record's
+plan. It changes no files or other records, drops no entries above or below the path,
+and refuses when no other record claims it. A claim made by an executable or managed
+scope is not an entry, so `unclaim` cannot drop it from the record that holds it.
 
 ## Shell edit provenance
 

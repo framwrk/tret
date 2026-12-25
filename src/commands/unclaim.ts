@@ -7,6 +7,7 @@
 // possible. It refuses when the path is not claimed, or when the selected record is the only
 // claimant, because that would stop tracking a path rather than resolve a conflict.
 
+import { type Claim, unclaimSharedPath } from "../lib/claims";
 import { EXIT_AMBIGUOUS, EXIT_BLOCKED, EXIT_NOT_FOUND, EXIT_USAGE } from "../constants";
 import { FileStorage, collectUnreferencedBlobs } from "../lib/store";
 import { emitJson, isJsonMode } from "../lib/json-output";
@@ -16,7 +17,6 @@ import { fail } from "../lib/failure";
 import { log } from "../lib/utilities";
 import { resolve } from "node:path";
 import { runStoreOperation } from "../lib/command-operation";
-import { unclaimSharedPath } from "../lib/uninstall-planner";
 
 /** Drops one record's claim on a shared path without touching disk or the other record. */
 export async function unclaim(selector: string | undefined, rawPath: string | undefined): Promise<void> {
@@ -44,7 +44,7 @@ export async function unclaim(selector: string | undefined, rawPath: string | un
 
   const record = selection.record;
   const path = resolve(rawPath);
-  const result = unclaimSharedPath(record, path, records);
+  const result = unclaimSharedPath(record, path, records, storage.homeDir);
 
   if (!result.ok) {
     if (result.reason === "not-claimed") {
@@ -70,15 +70,29 @@ export async function unclaim(selector: string | undefined, rawPath: string | un
       id: record.id,
       path,
       removed: result.removed,
-      remaining: result.remaining,
+      remaining: result.remaining.map(({ record: { id, name } }) => ({ id, name })),
     });
     return;
   }
 
   log(`unclaimed ${path} from ${record.name}`);
   for (const section of result.removed) log(`\tremoved the ${section} claim`);
-  for (const owner of result.remaining) log(`\tstill claimed by ${owner.name} (${owner.id})`);
+  for (const claim of result.remaining) log(`\tstill claimed by ${claim.record.name} (${claim.record.id})${describeClaim(claim)}`);
   log("\tnothing on disk was changed; uninstall can now plan against the remaining owner");
+}
+
+/** Names the recorded path behind a claim that is not simply the same path. */
+function describeClaim(claim: Claim): string {
+  switch (claim.reason) {
+    case "same-path":
+      return "";
+    case "managed-scope":
+      return `: it is inside its managed scope ${claim.path}`;
+    case "contains-claim":
+      return `: it contains ${claim.path}`;
+    case "same-object":
+      return `: it is the same object as ${claim.path}`;
+  }
 }
 
 function message(error: unknown): string {

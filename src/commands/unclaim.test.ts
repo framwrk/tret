@@ -252,4 +252,35 @@ describe("unclaim CLI", () => {
     expect(removed.code).toBe(0);
     expect(existsSync(path)).toBe(false);
   });
+
+  test("resolves a path an earlier trace recorded inside another record's managed root", async () => {
+    const home = makeHome();
+    const root = join(home, "other-root");
+    const path = join(root, "releases", "1", "file");
+    mkdirSync(join(root, "releases", "1"), { recursive: true });
+    writeFileSync(path, "runtime");
+    const other = record({
+      id: "rec-b",
+      name: "b",
+      executable: join(home, "b-tool"),
+      managedInstall: { kind: "pi", layout: "releases-v1", root },
+    });
+    writeRecords(home, [
+      record({ id: "rec-a", name: "a", executable: "", owned: [{ path, kind: "file", installedHash: sha256("runtime") }] }),
+      other,
+    ]);
+
+    const dryRun = async () => JSON.parse((await runCliResult(["uninstall", "a", "--dry-run", "--json"], home)).stdout).actions;
+    expect(await dryRun()).toEqual([{ action: "conflict", path, reason: "shared-owner" }]);
+    const approval = await runCliResult(["approve", "a", path, "--remove", "--yes", "--json"], home);
+    expect(JSON.parse(approval.stdout).error.code).toBe("approve-shared");
+
+    const result = await runCliResult(["unclaim", "a", path], home);
+    expect(result.code).toBe(0);
+    expect(`${result.stdout}\n${result.stderr}`).toContain(`still claimed by b (rec-b): it is inside its managed scope ${root}`);
+
+    expect(await dryRun()).toEqual([]);
+    expect(readRecords(home).find((entry) => entry.id === "rec-b")).toMatchObject(other);
+    expect(existsSync(path)).toBe(true);
+  });
 });

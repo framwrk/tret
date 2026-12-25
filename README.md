@@ -155,7 +155,8 @@ retained native objects block new mutations until explicitly reconciled/discarde
 
 ### Shared paths
 
-- Two records claiming one path block uninstall until resolved.
+- Two records claiming one path block uninstall until resolved. A record also claims its
+  executable and everything inside its managed install root or package scope.
 - `unclaim` changes no files and leaves the remaining record untouched.
 - `unclaim` refuses paths the record does not claim or paths only that record claims.
 - Delegated-removal overlaps always block, even with `--force`.
