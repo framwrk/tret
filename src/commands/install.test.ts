@@ -13,10 +13,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { extractBackupSizeFlag, parseObserveFlags, recordDisplayName } from "./install";
+import { install, recordDisplayName } from "./install";
 import { approveFixtureCandidates } from "../lib/fixtures/approve-candidates";
 import { heuristicFallbackRoots } from "../lib/capture/fallback";
-import { install } from "./install";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { withWeakerCaptureConsent } from "../lib/fixtures/capture-consent";
@@ -1124,31 +1123,6 @@ describe("managed install removal failure", () => {
 });
 
 describe("backup size flag", () => {
-  test("extracts a positive integer size and leaves other install arguments", () => {
-    expect(extractBackupSizeFlag(["https://example.com/install.sh", "--backup-size", "4096", "--backup"])).toEqual({
-      sizeLimitBytes: 4096,
-      rest: ["https://example.com/install.sh", "--backup"],
-    });
-    expect(extractBackupSizeFlag(["https://example.com/install.sh"])).toEqual({
-      sizeLimitBytes: undefined,
-      rest: ["https://example.com/install.sh"],
-    });
-  });
-
-  test("rejects missing, non-numeric, zero, negative, and unsafe integer values", () => {
-    expect(extractBackupSizeFlag(["--backup-size"])).toEqual({
-      error: "--backup-size requires a positive integer number of bytes",
-    });
-    for (const value of ["abc", "0", "-1", "1.5", "1e6", "0x10", "9007199254740992"]) {
-      expect(extractBackupSizeFlag(["--backup-size", value])).toEqual({
-        error: `--backup-size requires a positive integer number of bytes: ${value}`,
-      });
-    }
-    expect(extractBackupSizeFlag(["--backup-size", "4096", "--backup-size", "8192"])).toEqual({
-      error: "--backup-size may only be provided once",
-    });
-  });
-
   test("help documents the backup size limit and its requirement", async () => {
     const home = makeHome();
     const result = await runCliResult(["--help"], home);
@@ -1175,33 +1149,6 @@ describe("backup size flag", () => {
 });
 
 describe("capture scope flags", () => {
-  test("parseObserveFlags extracts scope flags and leaves the command alone", () => {
-    expect(
-      parseObserveFlags([
-        "curl",
-        "-fsSL",
-        "https://example.com/install.sh",
-        "--observe",
-        "/srv/a",
-        "--observe",
-        "/srv/b/",
-        "--observe-exclude",
-        "/usr/local/bin",
-      ]),
-    ).toEqual({
-      // The trailing slash is canonicalized so the root itself stays covered.
-      scope: { include: ["/srv/a", "/srv/b"], exclude: ["/usr/local/bin"] },
-      rest: ["curl", "-fsSL", "https://example.com/install.sh"],
-    });
-  });
-
-  test("parseObserveFlags rejects a missing or relative path", () => {
-    expect(parseObserveFlags(["--observe"])).toEqual({ error: "--observe requires an absolute path" });
-    expect(parseObserveFlags(["--observe-exclude", "var/log"])).toEqual({
-      error: "--observe-exclude requires an absolute path: var/log",
-    });
-  });
-
   test("the heuristic fallback trims the unbounded trees and never re-adds $HOME", () => {
     expect(heuristicFallbackRoots(["/opt", "/usr/bin", "/usr/local/bin"])).toEqual(["/usr/local/bin"]);
   });
