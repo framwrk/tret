@@ -55,7 +55,7 @@ logical v2 is not a supported storage format. Logical payloads up to
 256 KiB stay inline. Larger payloads use immutable SHA-256-addressed chunks of at
 most 1 MiB, named `<operation-id>.<sha256>.part` beside the manifest. Readers
 verify every referenced chunk and its length before reconstructing an operation;
-missing, changed or unsupported chunks fail closed. The manifest is published
+missing, changed or unsupported chunks fail closed as [damaged evidence](recovery.md#damaged-evidence). The manifest is published
 atomically only after its chunks are flushed. A small prepared intent precedes
 a large initial snapshot, so interrupted writes retain an addressable operation.
 
@@ -118,8 +118,9 @@ refusals as structured exit 5, or malformed-limit errors as exit 2. A quota fail
 after recovery target actions may have started exits 1 and preserves the last
 durable cursor; it is not reported as an untouched refusal.
 
-Exact-id inspection/discard/purge remain available when a lowered aggregate limit
-prevents full listing. Explicit discard alone may atomically stage a replacement
+Exact-id inspection/discard/purge remain available when a lowered aggregate limit or
+another damaged receipt prevents full listing. They refuse a receipt that is itself
+[damaged](recovery.md#damaged-evidence). Explicit discard alone may atomically stage a replacement
 up to the existing 16 MiB manifest ceiling even over an existing/lowered quota,
 so large valid receipts keep all retained locations while relinquishing evidence.
 New original-discard decisions have a separate 64 KiB tombstone ceiling. Each

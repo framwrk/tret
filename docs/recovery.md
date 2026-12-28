@@ -96,6 +96,27 @@ objects must be reconciled manually; explicit discard relinquishes the receipt's
 references without deleting target or staging files. Their locations remain in
 the discarded summary. JSON/noninteractive recovery decisions require `--yes`.
 
+## Damaged evidence
+
+A file in `.tret/operations/` is damaged when Tret cannot use its content or does not
+recognize its name: a truncated or invalid receipt, a missing or altered chunk, a file
+above its format limit, or a stray file. A receipt written by a newer Tret looks the same
+to an older one. Damage could hide unfinished work or the only reference to a blob, so
+it blocks every mutation and blob collection. Tret never skips, moves or deletes it.
+
+| When it is found                              | Code                        | Exit |
+| --------------------------------------------- | --------------------------- | ---- |
+| Before the command changed or ran anything    | `operation-damaged`         | 5    |
+| By `recover`, before it changed anything      | `recover-blocked`           | 5    |
+| After external work or cleanup may have begun | `operation-damaged-partial` | 1    |
+
+The message names the damaged file. `inspect` and `uninstall --dry-run` also refuse when
+they need receipts; `list` does not read them. No command can repair or discard a damaged
+receipt, so inspect the named file and reconcile it manually. After a partial failure,
+also run `tret recover` to check for an unfinished operation. Other receipts can still
+be inspected, discarded and purged by exact id. A file that cannot be read at all, for
+example because of its permissions, is not reported as damaged.
+
 ## Garbage collection and private storage
 
 Both GC entry points serialize their reference read and sweep with writers. Active
