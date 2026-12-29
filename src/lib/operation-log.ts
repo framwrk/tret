@@ -1,9 +1,9 @@
 import { type CaptureResourceReport, validCaptureResources } from "./capture/budget";
+import { DamagedOperationError, parseEvidence, readEvidence } from "./operation-damage";
 import { OPERATION_INLINE_BYTES, type OperationEnvelope, chunkName, chunkOwner, isEnvelope, operationText, prepareEnvelope, readEnvelope, removeOperationChunks } from "./operation-chunks";
 import {
   PRIVATE_FILE_MODE,
   assertDirectoryIfExists,
-  readFileIfExists,
   writeFileAtomic,
   writeFileAtomicExclusive,
 } from "./atomic";
@@ -96,12 +96,16 @@ export class OperationLog {
       .filter((name) => !name.endsWith(".tmp") && !chunkOwner(name))
       .sort()
       .map((name) => {
-        if (!name.endsWith(".json") || !UUID.test(name.slice(0, -5))) throw new Error(`unrecognized recovery entry: ${name}`);
+        if (!name.endsWith(".json") || !UUID.test(name.slice(0, -5))) throw new DamagedOperationError(join(this.directory, name), "unrecognized recovery entry");
         return name;
       });
   }
 
-  /** An exact id remains inspectable/discardable even when aggregate listing refuses. */
+  /**
+   * Reads one receipt without the others, so an exact id stays inspectable and discardable when
+   * listing refuses over limits or another file's damage. A receipt that is itself damaged throws
+   * here too, and nothing can discard it.
+   */
   get(id: string): DurableOperation | undefined {
     return this.readOperation(id);
   }
@@ -110,11 +114,12 @@ export class OperationLog {
     if (!UUID.test(id)) throw new Error(`invalid operation id: ${id}`);
     assertDirectoryIfExists(this.stateDir);
     assertDirectoryIfExists(this.directory);
-    const bytes = readFileIfExists(join(this.directory, `${id}.json`), MAX_OPERATION_BYTES);
+    const path = join(this.directory, `${id}.json`);
+    const bytes = readEvidence(path, MAX_OPERATION_BYTES);
     if (!bytes) return undefined;
-    const stored: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const stored: unknown = parseEvidence(path, new TextDecoder().decode(bytes));
     if (isEnvelope(stored, id)) return { kind: "envelope", value: stored, bytes: stored.bytes };
-    if (!validOperation(stored) || stored.version !== 1 || stored.id !== id) throw new Error(`invalid operation evidence: ${id}.json`);
+    if (!validOperation(stored) || stored.version !== 1 || stored.id !== id) throw this.invalidEvidence(id);
     return { kind: "legacy", value: stored, bytes: bytes.byteLength };
   }
 
@@ -124,8 +129,12 @@ export class OperationLog {
     account?.(stored.bytes);
     const operation: unknown = stored.kind === "envelope"
       ? readEnvelope(this.directory, stored.value, () => account?.(0)) : stored.value;
-    if (!validOperation(operation) || operation.id !== id) throw new Error(`invalid operation evidence: ${id}.json`);
+    if (!validOperation(operation) || operation.id !== id) throw this.invalidEvidence(id);
     return operation;
+  }
+
+  private invalidEvidence(id: string): DamagedOperationError {
+    return new DamagedOperationError(join(this.directory, `${id}.json`), "invalid operation evidence, either corrupt or written by a newer version of Tret");
   }
 
   private logicalGuard(): (bytes: number, id: string) => void {
@@ -227,7 +236,10 @@ export class OperationLog {
       return next;
     }
     catch (error) {
-      if (error instanceof RecoveryRetentionError && ["running", "captured", "applying"].includes(operation.stage)) error.executionMayHaveStarted = true;
+      const started = ["running", "captured", "applying"].includes(operation.stage);
+      if (error instanceof RecoveryRetentionError && started) error.executionMayHaveStarted = true;
+      // An uninstall with no tracked files has already dropped its record when it completes from `prepared`.
+      if (error instanceof DamagedOperationError && (started || change.stage === "completed")) error.executionMayHaveStarted = true;
       throw error;
     }
   }
@@ -395,12 +407,14 @@ function validOperation(value: unknown): value is DurableOperation {
       (Array.isArray(operation.baseline) &&
         operation.baseline.every(
           (entry) =>
+            entry !== null &&
             typeof entry.path === "string" &&
             entry.path.startsWith("/") &&
             ["file", "directory", "symlink", "unknown"].includes(entry.kind),
         ))) &&
     (operation.capture === undefined ||
-      (typeof operation.capture.backend === "string" &&
+      (operation.capture !== null &&
+        typeof operation.capture.backend === "string" &&
         ["complete", "partial", "heuristic"].includes(operation.capture.completeness) &&
         (operation.capture.observations === undefined || (operation.kind === "trace" && validTraceObservations(operation.capture.observations))) &&
         Array.isArray(operation.capture.events) &&
@@ -413,7 +427,8 @@ function validOperation(value: unknown): value is DurableOperation {
       (Array.isArray(operation.retainedPaths) &&
         operation.retainedPaths.every((path) => typeof path === "string" && path.startsWith("/")))) &&
     (operation.execution === undefined ||
-      (typeof operation.execution.recordId === "string" &&
+      (operation.execution !== null &&
+        typeof operation.execution.recordId === "string" &&
         operation.execution.recordId.length > 0 &&
         Array.isArray(operation.execution.roots) &&
         operation.execution.roots.every((path) => typeof path === "string" && path.startsWith("/")) &&

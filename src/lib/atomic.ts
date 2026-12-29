@@ -35,6 +35,14 @@ class PrivateReadChangedError extends Error {
   }
 }
 
+/** The file is larger than its format allows, so its content was not read. */
+export class PrivateReadLimitError extends Error {
+  constructor(path: string, readonly maxBytes: number) {
+    super(`private state exceeds ${maxBytes} bytes: ${path}`);
+    this.name = "PrivateReadLimitError";
+  }
+}
+
 /** Creates `dir` (and parents) owned by the current user, tightening permissions on an existing dir. */
 export function ensurePrivateDir(dir: string): void {
   assertDirectoryIfExists(dir);
@@ -90,7 +98,7 @@ function readPrivateFileOnce(path: string, maxBytes: number): Uint8Array | undef
     const node = fstatSync(fd, { bigint: true });
     if (!node.isFile()) throw new Error(`private state is not a regular file: ${path}`);
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error("invalid private read limit");
-    if (node.size > BigInt(maxBytes)) throw new Error(`private state exceeds ${maxBytes} bytes: ${path}`);
+    if (node.size > BigInt(maxBytes)) throw new PrivateReadLimitError(path, maxBytes);
     const bytes = Buffer.alloc(Number(node.size));
     let total = 0;
     while (total < bytes.byteLength) {

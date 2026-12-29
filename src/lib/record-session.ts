@@ -7,11 +7,11 @@
 
 import { EXIT_AMBIGUOUS, EXIT_NOT_FOUND } from "../constants";
 import { formatSelectionCandidates, selectRecord } from "./record-selection";
+import { refuseStoreError, runStoreOperation } from "./command-operation";
 import { FileStorage } from "./store";
 import type { RecordV4 } from "../types";
 import { fail } from "./failure";
 import { log } from "./utilities";
-import { runStoreOperation } from "./command-operation";
 
 /** What a command body receives: its record, the snapshot it came from, and the store both live in. */
 export type RecordSession = {
@@ -40,7 +40,8 @@ export type RecordSessionOptions = {
  * Without a record, `work` never runs and the process exits. `command` prefixes the error code:
  * `<command>-records` (1) for an unreadable records file, `<command>-ambiguous` (4) after listing
  * the candidates, `<command>-not-found` (3). Store refusals such as `operation-locked` keep their
- * shared codes. Check usage and consent before calling: those refusals must not wait for the store.
+ * shared codes, also when a read-only command looks at receipts. Check usage and consent before
+ * calling: those refusals must not wait for the store.
  */
 export async function withRecord(
   command: string,
@@ -57,7 +58,13 @@ export async function withRecord(
     for (const candidate of formatSelectionCandidates(selection)) log(`\t${candidate}`);
     fail(`${command}-${selection.reason}`, selection.message, selection.reason === "ambiguous" ? EXIT_AMBIGUOUS : EXIT_NOT_FOUND);
   };
-  return options.readOnly ? open() : runStoreOperation(storage, open);
+  if (!options.readOnly) return runStoreOperation(storage, open);
+  try {
+    await open();
+  } catch (error) {
+    refuseStoreError(error);
+    throw error;
+  }
 }
 
 async function readRecords(command: string, storage: FileStorage): Promise<RecordV4[]> {

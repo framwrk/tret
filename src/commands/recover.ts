@@ -4,9 +4,11 @@ import { RecoveryLimitError, RecoveryRetentionError } from "../lib/recovery-rete
 import { confirm, log } from "../lib/utilities";
 import { discardOriginal, inspectOriginal, originalId, purgeDiscarded } from "../lib/recovery-originals";
 import { emitJson, isJsonMode } from "../lib/json-output";
+import { DamagedOperationError } from "../lib/operation-damage";
 import { fail } from "../lib/failure";
 import { formatTraceObservations } from "../lib/capture/trace-observations";
 import { operationSummary } from "../lib/operation-log";
+import { refuseDamagedOperation } from "../lib/command-operation";
 import { resumeOperation } from "../lib/recovery";
 
 type RecoveryAction = "inspect" | "resume" | "discard" | "purge";
@@ -16,6 +18,9 @@ export async function recover(id: string | undefined, action: RecoveryAction, ye
     if (error instanceof RecordsCapacityError)
       fail(error.executionMayHaveStarted ? "records-capacity-partial" : "records-capacity", `${error.message}${error.executionMayHaveStarted ? "; work may have started; inspect the retained operation receipt" : ""}`, error.executionMayHaveStarted ? EXIT_ERROR : EXIT_BLOCKED);
     if (error instanceof RecoveryLimitError) fail("recover-limits", error.message, EXIT_USAGE);
+    // Damage found before any step ran stays a `recover-blocked` refusal, whose message names the file.
+    const damage = error instanceof Error && error.cause instanceof DamagedOperationError ? error.cause : error;
+    if (damage instanceof DamagedOperationError && damage.executionMayHaveStarted) refuseDamagedOperation(error);
     const retention = error instanceof RecoveryRetentionError ? error : error instanceof Error && error.cause instanceof RecoveryRetentionError ? error.cause : undefined;
     fail(retention ? retention.executionMayHaveStarted ? "recovery-evidence-partial" : "recover-retention" : "recover-blocked", error instanceof Error ? error.message : String(error), retention?.executionMayHaveStarted ? EXIT_ERROR : EXIT_BLOCKED);
   }

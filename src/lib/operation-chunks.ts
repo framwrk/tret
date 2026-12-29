@@ -1,4 +1,5 @@
-import { PRIVATE_FILE_MODE, isErrno, readFileIfExists, writeFileExclusive } from "./atomic";
+import { DamagedOperationError, parseEvidence, readEvidence } from "./operation-damage";
+import { PRIVATE_FILE_MODE, isErrno, writeFileExclusive } from "./atomic";
 import { lstatSync, opendirSync } from "node:fs";
 import type { DurableOperation } from "./operation-log";
 import { NativeDirectory } from "./native-filesystem";
@@ -70,24 +71,26 @@ export function isEnvelope(value: unknown, id: string): value is OperationEnvelo
 }
 
 export function readEnvelope(directory: string, envelope: OperationEnvelope, check: () => void = () => {}): unknown {
+  const manifest = join(directory, `${envelope.id}.json`);
   check();
   if (envelope.inline !== undefined) {
     if (Buffer.byteLength(JSON.stringify(envelope.inline)) !== envelope.bytes)
-      throw new Error("invalid inline operation length");
+      throw new DamagedOperationError(manifest, "invalid inline operation length");
     return envelope.inline;
   }
   const bytes = Buffer.alloc(envelope.bytes);
   let offset = 0;
   for (const part of envelope.parts!) {
     check();
-    const chunk = readFileIfExists(join(directory, chunkName(envelope.id, part.hash)), OPERATION_CHUNK_BYTES);
+    const path = join(directory, chunkName(envelope.id, part.hash));
+    const chunk = readEvidence(path, OPERATION_CHUNK_BYTES);
     if (!chunk || chunk.byteLength !== part.bytes || hash(chunk) !== part.hash)
-      throw new Error("missing or corrupt operation chunk; evidence retained");
+      throw new DamagedOperationError(path, `missing or corrupt operation chunk of ${manifest}`);
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
   check();
-  return JSON.parse(bytes.toString("utf8"));
+  return parseEvidence(manifest, bytes.toString("utf8"));
 }
 
 /** New chunks are durable before the root. A failed publication preserves both the old root and available new parts. */
@@ -115,10 +118,10 @@ export function prepareEnvelope(
         );
       envelope.parts.push(part);
       const path = join(directory, chunkName(id, part.hash));
-      const existing = readFileIfExists(path, OPERATION_CHUNK_BYTES);
+      const existing = readEvidence(path, OPERATION_CHUNK_BYTES);
       if (existing) {
         if (existing.byteLength !== part.bytes || hash(existing) !== part.hash)
-          throw new Error("operation chunk content address mismatch; evidence retained");
+          throw new DamagedOperationError(path, "operation chunk content address mismatch");
       } else {
         retention.beforeWrite(path, chunk.byteLength);
         writeFileExclusive(path, chunk, PRIVATE_FILE_MODE);
