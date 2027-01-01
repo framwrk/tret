@@ -7,6 +7,7 @@ import type { CaptureBackend, CaptureCommand, CaptureSession } from "./capture/b
 import { CaptureBudgetError, type CaptureResourceReport } from "./capture/budget";
 import { captureBackendFor, heuristicCaptureBackendFor } from "./capture/current";
 import { currentPlatform, processPrivilege } from "./platform";
+import { errorMessage, log } from "./utilities";
 import { heuristicFallbackRoots, runCaptureFallback } from "./capture/fallback";
 import { runProgram, withInstaller } from "./installer";
 import { CaptureConsentError } from "./capture/preflight";
@@ -16,7 +17,6 @@ import type { TraceObservations } from "./capture/trace-observations";
 import { VERSION } from "../constants";
 import { adoptedEntries } from "./adoption";
 import { diff } from "./diff";
-import { log } from "./utilities";
 import { normalizationDetails } from "./capture/diagnostics";
 import { normalizeJournal } from "./journal/normalize";
 import { prepareCapture } from "./capture/preflight";
@@ -66,7 +66,7 @@ const KINDS = {
 /** Neither backend attached and the run may not continue without a window. The program was not run. */
 export class CaptureAttachError extends Error {
   constructor(primary: unknown, fallback: unknown) {
-    super(`could not attach a capture window; the tool was not run: ${message(primary)}; heuristic fallback failed: ${message(fallback)}`);
+    super(`could not attach a capture window; the tool was not run: ${errorMessage(primary)}; heuristic fallback failed: ${errorMessage(fallback)}`);
     this.name = "CaptureAttachError";
   }
 }
@@ -272,9 +272,9 @@ export class PreparedRun {
         } }),
       run: (session) => (command && session.runProgram?.()) ?? launch(program, command),
       ...(settings.now ? { now: settings.now } : {}),
-      onPrimaryFailure: (error) => log(`capture unavailable (${message(error)}); ${words.primaryFailed}`),
+      onPrimaryFailure: (error) => log(`capture unavailable (${errorMessage(error)}); ${words.primaryFailed}`),
       onFallbackFailure: (error) => {
-        if (kind === "install") log(`heuristic capture unavailable (${message(error)}); the install runs without an observation window`);
+        if (kind === "install") log(`heuristic capture unavailable (${errorMessage(error)}); the install runs without an observation window`);
       },
     }));
 
@@ -308,7 +308,7 @@ export class PreparedRun {
       after = closing;
       for (const reason of [...(before.errors ?? []), ...(closing.errors ?? [])]) budget.note(`metadata observation unknown: ${reason}`);
     } catch (error) {
-      budget.note(`after-execution observation failed: ${message(error)}`);
+      budget.note(`after-execution observation failed: ${errorMessage(error)}`);
     }
     budget.pause();
     return { exitCode, legacy: { changes, after, resources: budget.report(), ...(budget.losses.size ? { reason: [...budget.losses].join("; ") } : {}) } };
@@ -457,8 +457,4 @@ function withCommand<T>(program: ObservedProgram, use: (command?: CaptureCommand
 
 function launch(program: ObservedProgram, command?: CaptureCommand): Promise<number> {
   return "run" in program ? program.run() : runProgram(command!.program, command!.args);
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

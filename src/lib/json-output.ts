@@ -28,18 +28,7 @@ export function emitJson(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
-/** The document JSON mode prints for a failed run; the same message also goes to the terminal. */
-export type JsonErrorDocument = {
-  ok: false;
-  error: { code: string; message: string };
-};
-
-/** Builds the stable error document for `code`; kept separate so tests can assert its shape. */
-export function jsonErrorDocument(code: string, message: string): JsonErrorDocument {
-  return { ok: false, error: { code, message } };
-}
-
-/** Emits a JSON error document when JSON mode is on; a no-op otherwise. */
+/** Emits the stable JSON error document when JSON mode is on; a no-op otherwise. */
 export function emitJsonError(code: string, message: string): void {
-  if (jsonMode) emitJson(jsonErrorDocument(code, message));
+  if (jsonMode) emitJson({ ok: false, error: { code, message } });
 }

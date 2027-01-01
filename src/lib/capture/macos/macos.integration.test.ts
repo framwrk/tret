@@ -2,7 +2,7 @@ import { FIXTURE, applyFixtureInstall, buildFixtureScope } from "./fixtures";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { MacosHeuristicCaptureBackend } from "./backend";
-import { hashFile } from "./scoped";
+import { hashBoundedContent } from "../content";
 import { join } from "node:path";
 import { normalizeJournal } from "../../journal/normalize";
 import { tmpdir } from "node:os";
@@ -53,10 +53,10 @@ describe("macOS heuristic backend (integration fixture)", () => {
         join(scope, FIXTURE.binary),
       );
       expect(effects.owned.find((entry) => entry.path === join(scope, FIXTURE.readme))?.installedHash).toBe(
-        await hashFile(join(scope, FIXTURE.readme)),
+        await hashBoundedContent(join(scope, FIXTURE.readme)),
       );
       expect(effects.owned.find((entry) => entry.path === join(scope, FIXTURE.secondBinary))?.installedHash).toBe(
-        await hashFile(join(scope, FIXTURE.secondBinary)),
+        await hashBoundedContent(join(scope, FIXTURE.secondBinary)),
       );
 
       expect(effects.mutated.map((entry) => entry.path)).toEqual([
@@ -64,7 +64,7 @@ describe("macOS heuristic backend (integration fixture)", () => {
         join(scope, FIXTURE.binary),
       ]);
       expect(effects.mutated.find((entry) => entry.path === join(scope, FIXTURE.configFile))?.installedHash).toBe(
-        await hashFile(join(scope, FIXTURE.configFile)),
+        await hashBoundedContent(join(scope, FIXTURE.configFile)),
       );
       expect(effects.deleted.map((entry) => entry.path)).toEqual([join(scope, FIXTURE.removedFile)]);
 

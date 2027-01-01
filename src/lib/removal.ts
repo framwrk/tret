@@ -4,6 +4,7 @@ import { type OwnedRecord, collapsePathLines } from "./owned-tree";
 import type { UninstallAction, UninstallDetectedKind, UninstallPlan } from "./uninstall-planner";
 import type { Storage } from "./storage";
 import { currentPlatform } from "./platform";
+import { errorMessage } from "./utilities";
 import { nativeRestoreSource } from "./restore-source";
 
 // Verified uninstall (phase 7). The planner decides what is safe to do; this module carries it out.
@@ -121,13 +122,9 @@ export async function applyUninstallPlan(plan: UninstallPlan, options: ApplyUnin
       }
     } catch (error) {
       failed.push(action.path);
-      outcomes.push({ path: action.path, outcome: "failed", reason: message(error) });
+      outcomes.push({ path: action.path, outcome: "failed", reason: errorMessage(error) });
     }
   }
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /**

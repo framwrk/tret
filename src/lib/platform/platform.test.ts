@@ -1,5 +1,5 @@
 import type { CaseDetection, Platform } from "./types";
-import { LINUX_PLATFORM, MACOS_PLATFORM, caseSensitiveForPaths, hostArch, platformFor } from "./index";
+import { LINUX_PLATFORM, MACOS_PLATFORM, caseSensitiveForPaths } from "./index";
 import { describe, expect, test } from "bun:test";
 
 // The pre-rewrite macOS tables, copied here verbatim so the platform seam is provably equivalent.
@@ -64,17 +64,6 @@ const LEGACY_SHARED_ABSOLUTE = [
 const LEGACY_RC_FILES = [".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile"];
 
 describe("platform tables", () => {
-  test("both tables satisfy the Platform contract", () => {
-    const platforms: Platform[] = [MACOS_PLATFORM, LINUX_PLATFORM];
-    expect(platforms.map((platform) => platform.id)).toEqual(["darwin", "linux"]);
-    expect(platformFor("darwin")).toBe(MACOS_PLATFORM);
-    expect(platformFor("linux")).toBe(LINUX_PLATFORM);
-  });
-
-  test("hostArch maps to a release architecture", () => {
-    expect(["arm64", "x64"]).toContain(hostArch());
-  });
-
   test("macOS preserves the pre-rewrite snapshot and search roots", () => {
     expect(MACOS_PLATFORM.scopeRoots).toEqual(LEGACY_SNAPSHOT_ROOTS);
     expect(MACOS_PLATFORM.searchRootsAbsolute).toEqual(LEGACY_SNAPSHOT_ROOTS);
@@ -131,25 +120,6 @@ describe("platform tables", () => {
 
     const profileD = LINUX_PLATFORM.shellConfigs.find((config) => config.path === "/etc/profile.d");
     expect(profileD).toMatchObject({ scope: "absolute", kind: "directory" });
-  });
-
-  test("artifact naming follows the os/arch matrix (D9)", () => {
-    expect(MACOS_PLATFORM.artifacts.archiveName("arm64")).toBe("tret-darwin-arm64.tar.gz");
-    expect(MACOS_PLATFORM.artifacts.archiveName("x64")).toBe("tret-darwin-x64.tar.gz");
-    expect(LINUX_PLATFORM.artifacts.archiveName("arm64")).toBe("tret-linux-arm64.tar.gz");
-    expect(LINUX_PLATFORM.artifacts.archiveName("x64")).toBe("tret-linux-x64.tar.gz");
-    expect(MACOS_PLATFORM.artifacts.hashCommand).toBe("shasum -a 256");
-    expect(LINUX_PLATFORM.artifacts.hashCommand).toBe("sha256sum");
-    expect(MACOS_PLATFORM.artifacts.checksumFile).toBe("checksums.txt");
-  });
-
-  test("both platforms support privileged installs but never escalate silently (D8)", () => {
-    for (const platform of [MACOS_PLATFORM, LINUX_PLATFORM]) {
-      expect(platform.privilege.support).toBe("supported");
-      expect(platform.privilege.defaultPrivilege).toBe("user");
-      expect(platform.privilege.sudoAwareUninstall).toBe(true);
-      expect(platform.privilege.neverEscalate).toBe(true);
-    }
   });
 
   test("case behavior keeps each OS default only as the last resort (D10)", () => {

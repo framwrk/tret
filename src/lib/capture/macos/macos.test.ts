@@ -1,11 +1,11 @@
 import type { Journal, JournalEvent, JournalEventInput } from "../events";
+import { MACOS_PLATFORM, observationRoots } from "../../platform";
 import type { ScopedNode, ScopedSnapshot } from "./scoped";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { diffScopedSnapshots, filesToHash, scanScopedRoots, scopedPathKey } from "./scoped";
-import { isVolatileChurnPath, macosHeuristicRoots } from "./scope";
-import { MACOS_PLATFORM } from "../../platform";
 import { MacosHeuristicCaptureBackend } from "./backend";
+import { isVolatileChurnPath } from "./scope";
 import { join } from "node:path";
 import { normalizeJournal } from "../../journal/normalize";
 import { tmpdir } from "node:os";
@@ -37,7 +37,7 @@ function normalize(events: JournalEventInput[]) {
 
 describe("macOS scope roots", () => {
   test("derive from the platform table (D3)", () => {
-    const roots = macosHeuristicRoots({ home: "/Users/tester" });
+    const roots = observationRoots(MACOS_PLATFORM, { home: "/Users/tester" });
     expect(roots).toContain("/opt/homebrew/bin");
     expect(roots).toContain("/usr/local/bin");
     expect(roots).toContain("/Users/tester/.config");
@@ -49,7 +49,7 @@ describe("macOS scope roots", () => {
   });
 
   test("honor user include/exclude additions (D3)", () => {
-    const roots = macosHeuristicRoots({
+    const roots = observationRoots(MACOS_PLATFORM, {
       home: "/Users/tester",
       include: ["/Users/tester/.mytool"],
       exclude: ["/Users/tester/.cache"],
@@ -59,7 +59,7 @@ describe("macOS scope roots", () => {
   });
 
   test("the trimmed capture root set keeps real install surfaces and drops volatile Library subtrees (D3 revision)", () => {
-    const roots = macosHeuristicRoots({ home: "/Users/tester" });
+    const roots = observationRoots(MACOS_PLATFORM, { home: "/Users/tester" });
     const expected = [
       "/opt/homebrew/bin",
       "/usr/local/bin",

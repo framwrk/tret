@@ -2,7 +2,6 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   describeManagedInstall,
   detectManagedInstall,
-  isManagedInstallPath,
   withoutManagedInstallPaths,
 } from "./managed-install";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -106,17 +105,6 @@ describe("detectManagedInstall", () => {
 });
 
 describe("managed install paths", () => {
-  test("matches the root and its subtree but not a launcher outside it", () => {
-    const root = "/home/.pi/agent/install";
-    const managed = { kind: "pi-managed-install", layout: "releases-v1", root };
-
-    expect(isManagedInstallPath(root, managed)).toBe(true);
-    expect(isManagedInstallPath(join(root, "releases", "1.0.0", "node_modules"), managed)).toBe(true);
-    expect(isManagedInstallPath("/home/.pi/agent/bin/pi", managed)).toBe(false);
-    // A path that merely shares a prefix must not match.
-    expect(isManagedInstallPath(`${root}-backup`, managed)).toBe(false);
-  });
-
   test("drops the root subtree and keeps the launcher and ancestors", () => {
     const root = "/home/.pi/agent/install";
     const managed = { kind: "pi-managed-install", layout: "releases-v1", root };

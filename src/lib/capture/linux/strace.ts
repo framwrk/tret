@@ -280,7 +280,6 @@ class StraceParser {
   private rootKey?: string;
   private seededRoot = false;
   rootExited = false;
-  private readonly seenUnsupported = new Set<string>();
 
   constructor(options: ParseStraceOptions) {
     this.options = options;
@@ -380,7 +379,7 @@ class StraceParser {
     const entry = StraceParser.syscalls[syscall]!;
     if (entry.loss !== undefined) {
       if (failed || entry.lossWhen?.(args) === false) return;
-      this.markUnsupported(syscall, undefined);
+      this.unsupported.add(syscall);
       this.emit({ op: "unsupported", at, pid, syscall, reason: entry.loss });
     } else if (failed && !entry.appliesOnFailure) return;
     entry.apply?.(this, { at, pid, syscall, args, ret });
@@ -425,7 +424,7 @@ class StraceParser {
       path = this.resolvePathAt(args[0], args[1], pid);
       flags = args[2] ?? "";
     }
-    const fd = fdFromReturn(ret);
+    const fd = fdNumber(ret);
     if (fd !== undefined) this.fdMap(pid).delete(fd);
 
     let mode = parseMode(args[args.length - 1]);
@@ -527,13 +526,6 @@ class StraceParser {
   private emitMkdir(at: number, pid: number | undefined, path: AbsolutePath | undefined, rawMode: string | undefined): void {
     if (path === undefined) return;
     this.emit({ op: "mkdir", at, pid, path, mode: parseMode(rawMode) });
-  }
-
-  private markUnsupported(syscall: string, path: AbsolutePath | undefined): void {
-    const key = path === undefined ? syscall : `${syscall}:${path}`;
-    if (this.seenUnsupported.has(key)) return;
-    this.seenUnsupported.add(key);
-    this.unsupported.add(syscall);
   }
 
   private processState(pid: number | undefined): ProcessState {
@@ -954,11 +946,6 @@ function fdAnnotation(raw: string | undefined): string | undefined {
 function decodeLinkTarget(raw: string | undefined): AbsolutePath | undefined {
   if (raw === undefined) return undefined;
   return decodeStraceString(raw);
-}
-
-function fdFromReturn(ret: string): number | undefined {
-  const match = /^(\d+)/.exec(ret.trim());
-  return match ? Number(match[1]) : undefined;
 }
 
 function isSharedWritableFileMap(args: string[]): boolean {

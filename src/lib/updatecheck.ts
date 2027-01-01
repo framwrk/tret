@@ -2,7 +2,6 @@ import type { AbsolutePath, UpdateCheckFile } from "../types";
 import { INSTALLED_BINARY, UPDATE_CHECK_PATH } from "../constants";
 import { dirname, join } from "node:path";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { hostArtifact } from "./artifacts";
 import { log } from "./utilities";
 import { randomUUID } from "node:crypto";
 
@@ -18,9 +17,9 @@ const FETCH_TIMEOUT_MS = 3000;
  * notice on its own. Silent when up to date, and silent on any failure.
  */
 export async function checkForUpdate(): Promise<void> {
-  // No artifact for this OS/arch: there is nothing to compare the binary against.
-  const artifact = hostArtifact();
-  if (!artifact) return;
+  // No release binary for this OS/arch: there is nothing to compare the installed one against.
+  const { platform, arch } = process;
+  if ((platform !== "darwin" && platform !== "linux") || (arch !== "arm64" && arch !== "x64")) return;
 
   const cached = readCache();
   if (cached && Date.now() - Date.parse(cached.checkedAt) < CHECK_INTERVAL_MS) {
@@ -32,7 +31,7 @@ export async function checkForUpdate(): Promise<void> {
 
   const tag = await latestTag();
   if (!tag) return;
-  const expected = await releasedChecksum(tag, artifact.binary);
+  const expected = await releasedChecksum(tag, `tret-${platform}-${arch}`);
   if (!expected) return;
   const installed = await sha256(join(home(), INSTALLED_BINARY));
   if (!installed) return;

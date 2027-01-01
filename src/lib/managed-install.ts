@@ -77,11 +77,6 @@ export function detectManagedInstall(executable: AbsolutePath, owned: readonly O
   return undefined;
 }
 
-/** True when `path` is the managed root or sits under it (the payload Tret never owns). */
-export function isManagedInstallPath(path: AbsolutePath, managed: ManagedInstall): boolean {
-  return path === managed.root || path.startsWith(`${managed.root}/`);
-}
-
 /**
  * Keeps only the entries a record may own from a managed install: the whole root subtree (the
  * marker, release payload, staging, and `current-version`) is excluded from ordinary cleanup. The unresolved

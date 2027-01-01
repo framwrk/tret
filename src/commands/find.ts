@@ -3,6 +3,7 @@ import { caseSensitiveForPaths, currentPlatform, processPrivilege } from "../lib
 import { collapseOwned, recordedKindNeedsAttention, summarizeKinds } from "../lib/owned-tree";
 import { detectManagedInstall, withoutManagedInstallPaths } from "../lib/managed-install";
 import { emitJson, isJsonMode } from "../lib/json-output";
+import { errorMessage, log } from "../lib/utilities";
 import { findRelated, relatedSearchRoots } from "../lib/related";
 import { CaptureBudget } from "../lib/capture/budget";
 import { EXIT_USAGE } from "../constants";
@@ -10,7 +11,6 @@ import { FileStorage } from "../lib/store";
 import { adoptedEntries } from "../lib/adoption";
 import { detectManagedPackage } from "../lib/package-manager";
 import { fail } from "../lib/failure";
-import { log } from "../lib/utilities";
 import { randomUUID } from "node:crypto";
 import { resolveCommand } from "../lib/executable";
 import { runStoreOperation } from "../lib/command-operation";
@@ -39,7 +39,7 @@ export async function find(name: string | undefined): Promise<void> {
     records = await storage.loadRecords();
   } catch (error) {
     log("Error");
-    log(`\tcould not read the install records: ${message(error)}`);
+    log(`\tcould not read the install records: ${errorMessage(error)}`);
     process.exit(1);
   }
 
@@ -127,8 +127,4 @@ export function formatCandidatePaths(owned: OwnedEntry[], record: RecordV3): str
     );
   }
   return lines;
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

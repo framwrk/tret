@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { hashBytes, readFileBytes } from "./scoped";
 import { mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { MacosHeuristicCaptureBackend } from "./backend";
+import { hashBytes } from "./scoped";
 import { join } from "node:path";
 import { normalizeJournal } from "../../journal/normalize";
+import { readBoundedContent } from "../content";
 import { tmpdir } from "node:os";
 
 // Criterion 3 at the capture layer: with backups enabled the macOS fallback reads pre-existing
@@ -28,7 +29,7 @@ describe("macOS heuristic before-image capture (D2)", () => {
       const backups = { enabled: true, sizeLimitBytes: 10 };
       const backend = new MacosHeuristicCaptureBackend({
         // Simulate a file the process cannot read, so no before-image can be captured for it.
-        read: async (path) => (path === secret ? undefined : readFileBytes(path)),
+        read: async (path) => (path === secret ? undefined : readBoundedContent(path)),
       });
       const session = await backend.start({ pid: process.pid, privilege: "user", roots: [scope], backups });
 

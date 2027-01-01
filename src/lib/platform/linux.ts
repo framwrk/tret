@@ -8,7 +8,6 @@ import { detectCaseBehavior } from "./case";
  */
 export const LINUX_PLATFORM: Platform = {
   id: "linux",
-  label: "Linux",
   // `/opt` is deliberately not a capture root: it is an unbounded shared system tree (a runner's
   // /opt/hostedtoolcache is a multi-GB tool cache), so observing it whole costs far more than the
   // tool directories Tret targets. `tret find` still searches it via `searchRootsAbsolute`.
@@ -84,18 +83,6 @@ export const LINUX_PLATFORM: Platform = {
     { shell: "fish", scope: "home", path: ".config/fish/config.fish", kind: "file" },
     { shell: "sh", scope: "absolute", path: "/etc/profile.d", kind: "directory" },
   ],
-  privilege: {
-    support: "supported",
-    defaultPrivilege: "user",
-    sudoAwareUninstall: true,
-    neverEscalate: true,
-  },
-  artifacts: {
-    binary: "tret",
-    archiveName: (arch) => `tret-linux-${arch}.tar.gz`,
-    checksumFile: "checksums.txt",
-    hashCommand: "sha256sum",
-  },
   case: {
     defaultCaseSensitive: true,
     detect: detectCaseBehavior,

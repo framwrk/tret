@@ -12,6 +12,7 @@ import { type PathLine, ROUTINE_CONFLICTS, collapseOwned, collapsePathLines, sum
 import { RecoveryLimitError, RecoveryRetentionError } from "../lib/recovery-retention";
 import type { UninstallPlanner, UninstallVerification } from "../lib/uninstall-planner";
 import { VerifiedUninstallPlanner, inspectPath } from "../lib/uninstall-planner";
+import { describeCoverage, formatWindow } from "../lib/session";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { operationMatches, operationSummary } from "../lib/operation-log";
 import { FileStorage } from "../lib/store";
@@ -19,7 +20,6 @@ import type { RecordSession } from "../lib/record-session";
 import { buildCleanupPlan } from "../lib/cleanup-plan";
 import { fail } from "../lib/failure";
 import { formatTraceObservations } from "../lib/capture/trace-observations";
-import { formatWindow } from "../lib/session";
 import { log } from "../lib/utilities";
 import { ownershipConfidence } from "../lib/ownership";
 import { withRecord } from "../lib/record-session";
@@ -241,7 +241,7 @@ export function formatInspect(report: InspectReport, options: { all?: boolean } 
   if (report.url) lines.push(`url ${report.url}`);
   lines.push(`privilege ${report.privilege}; ${report.caseSensitive ? "case-sensitive" : "case-insensitive"} paths`);
   lines.push(
-    `capture ${report.capture.backend}, ${describeCompleteness(report.capture.completeness)} (${report.capture.confidence})`,
+    `capture ${report.capture.backend}, ${describeCoverage({ completeness: report.capture.completeness })} (${report.capture.confidence})`,
   );
   for (const segment of report.capture.segments) {
     const reason = segment.partialReason === undefined ? "" : ` (${segment.partialReason})`;
@@ -507,17 +507,6 @@ function describeChanged(entry: InspectChanged, kind: "mutated" | "deleted"): st
   const state = entry.exists ? "present" : "absent";
   const restore = entry.restorable ? "restorable" : "restoration unavailable";
   return `${entry.path} (${kind}, ${state}, ${restore}${entry.changedSinceInstall ? ", changed since install" : ""})`;
-}
-
-function describeCompleteness(completeness: CaptureCompleteness): string {
-  switch (completeness) {
-    case "complete":
-      return "process-tree coverage complete";
-    case "partial":
-      return "process-tree coverage partial";
-    case "heuristic":
-      return "heuristic attribution, no process tree";
-  }
 }
 
 function executableIsPresent(record: RecordV3, options: InspectOptions): boolean {

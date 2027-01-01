@@ -128,9 +128,6 @@ export type ObservationEvent = JournalEventBase & {
 export type JournalEvent =
   CreateEvent | WriteEvent | RenameEvent | UnlinkEvent | ChmodEvent | SymlinkEvent | MkdirEvent | RmdirEvent | ObservationEvent;
 
-/** The discriminant of `JournalEvent`. */
-export type JournalEventType = JournalEvent["type"];
-
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 /** An event before the journal assigns `seq` and `at`; the fake backend and tests use this shape. */
