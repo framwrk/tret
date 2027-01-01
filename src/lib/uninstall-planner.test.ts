@@ -1,4 +1,4 @@
-import type { UninstallAction, UninstallPlan, UninstallPlanner, UninstallVerification } from "./uninstall-planner";
+import type { UninstallPlan, UninstallVerification } from "./uninstall-planner";
 import { VerifiedUninstallPlanner, formatUninstallPlan, inspectPath } from "./uninstall-planner";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -644,63 +644,6 @@ describe("unclaimSharedPath", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.record.owned).toEqual([]);
-  });
-});
-
-describe("uninstall planner contract", () => {
-  test("a plan can express remove, restore, skip, detected, and conflict", async () => {
-    const stub: UninstallPlanner = {
-      async plan(target: RecordV3): Promise<UninstallPlan> {
-        const actions: UninstallAction[] = [
-          {
-            action: "remove",
-            path: target.owned[0]?.path ?? "/home/.local/bin/mytool",
-            kind: "file",
-            plannedState: { exists: true, kind: "file", hash: h("b") },
-          },
-          {
-            action: "restore",
-            path: target.mutated[0]?.path ?? "/home/.zshrc",
-            kind: "file",
-            beforeBlob: "blob-1",
-            plannedState: { exists: true, kind: "file", hash: h("b") },
-          },
-          { action: "skip", path: "/home/.mytool/gone", reason: "absent" },
-          { action: "detected", path: "/home/.mytool/churn", kind: "mutated" },
-          { action: "conflict", path: "/home/.mytool/edited", reason: "modified" },
-        ];
-        return {
-          recordId: target.id,
-          tool: target.name,
-          actions,
-          confidence: "observed",
-          requiresSudo: false,
-          incomplete: true,
-        };
-      },
-    };
-    const plan = await stub.plan(record());
-
-    expect(plan.actions.map((action) => action.action)).toEqual(["remove", "restore", "skip", "detected", "conflict"]);
-    expect(plan.incomplete).toBe(true);
-    expect(plan.requiresSudo).toBe(false);
-  });
-
-  test("the action union discriminates by its action field", () => {
-    const actions: UninstallAction[] = [{ action: "detected", path: "/home/.mytool/churn", kind: "mutated" }];
-    const action = actions[0];
-    if (!action) throw new Error("expected one action");
-
-    switch (action.action) {
-      case "remove":
-      case "restore":
-      case "skip":
-      case "conflict":
-        throw new Error("expected a detect-only action");
-      case "detected":
-        expect(action.kind).toBe("mutated");
-        break;
-    }
   });
 });
 

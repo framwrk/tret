@@ -8,13 +8,13 @@
 // records this window's coverage next to it.
 
 import type { AbsolutePath, CaptureSegment, DeletedEntry, MutatedEntry, OwnedEntry, RecordV3 } from "../types";
+import { BeforeExecutionError, describeCoverage } from "../lib/session";
 import { CaptureAttachError, prepareObservedRun } from "../lib/observed-run";
 import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE } from "../constants";
 import { collapseOwned, recordedKindNeedsAttention, summarizeKinds } from "../lib/owned-tree";
-import { confirm, log } from "../lib/utilities";
+import { confirm, errorMessage, log } from "../lib/utilities";
 import { emitJson, isJsonMode } from "../lib/json-output";
 import { formatTraceObservations, traceObservations } from "../lib/capture/trace-observations";
-import { BeforeExecutionError } from "../lib/session";
 import type { CaptureBackend } from "../lib/capture/backend";
 import { DEFAULT_BACKUP_POLICY } from "../lib/store";
 import { FileStorage } from "../lib/store";
@@ -62,51 +62,22 @@ export function mergeTraceEffects(
   effects: NormalizedEffects,
   claims: OtherClaims,
 ): TraceMergeResult {
-  const ownedPaths = new Set(record.owned.map((entry) => entry.path));
-  const mutatedPaths = new Set(record.mutated.map((entry) => entry.path));
-  const deletedPaths = new Set(record.deleted.map((entry) => entry.path));
-
+  const tracked = new Set([...record.owned, ...record.mutated, ...record.deleted].map((entry) => entry.path));
   const added: TraceAdded = { owned: [], mutated: [], deleted: [] };
   const skipped: TraceSkip[] = [];
-
-  for (const entry of effects.owned) {
-    if (ownedPaths.has(entry.path) || mutatedPaths.has(entry.path) || deletedPaths.has(entry.path)) {
-      skipped.push({ path: entry.path, reason: "already-tracked" });
-      continue;
+  const take = <T extends { path: AbsolutePath }>(entries: T[], into: T[]): void => {
+    for (const entry of entries) {
+      if (tracked.has(entry.path) || claims.has(entry.path)) {
+        skipped.push({ path: entry.path, reason: tracked.has(entry.path) ? "already-tracked" : "claimed-by-other" });
+        continue;
+      }
+      tracked.add(entry.path);
+      into.push(entry);
     }
-    if (claims.has(entry.path)) {
-      skipped.push({ path: entry.path, reason: "claimed-by-other" });
-      continue;
-    }
-    ownedPaths.add(entry.path);
-    added.owned.push(entry);
-  }
-
-  for (const entry of effects.mutated) {
-    if (ownedPaths.has(entry.path) || mutatedPaths.has(entry.path) || deletedPaths.has(entry.path)) {
-      skipped.push({ path: entry.path, reason: "already-tracked" });
-      continue;
-    }
-    if (claims.has(entry.path)) {
-      skipped.push({ path: entry.path, reason: "claimed-by-other" });
-      continue;
-    }
-    mutatedPaths.add(entry.path);
-    added.mutated.push(entry);
-  }
-
-  for (const entry of effects.deleted) {
-    if (ownedPaths.has(entry.path) || mutatedPaths.has(entry.path) || deletedPaths.has(entry.path)) {
-      skipped.push({ path: entry.path, reason: "already-tracked" });
-      continue;
-    }
-    if (claims.has(entry.path)) {
-      skipped.push({ path: entry.path, reason: "claimed-by-other" });
-      continue;
-    }
-    deletedPaths.add(entry.path);
-    added.deleted.push(entry);
-  }
+  };
+  take(effects.owned, added.owned);
+  take(effects.mutated, added.mutated);
+  take(effects.deleted, added.deleted);
 
   return {
     record: {
@@ -194,7 +165,7 @@ async function traceRecord({ storage, records, record }: RecordSession, yes: boo
   await observed.save(updated, { stage: partial ? "partial" : "completed", observations });
 
   if (captureError !== undefined)
-    fail("trace-capture-partial", `the tool ran, but capture checkpoint or close failed; retained available evidence: ${message(captureError)}`, EXIT_ERROR);
+    fail("trace-capture-partial", `the tool ran, but capture checkpoint or close failed; retained available evidence: ${errorMessage(captureError)}`, EXIT_ERROR);
 
   if (observed.budgetError)
     fail("trace-capture-partial", `the tool ran, but capture exceeded its budget; retained the unknown segment and recovery receipt: ${observed.budgetError.message}`, EXIT_ERROR);
@@ -293,22 +264,4 @@ export function formatAddedOwned(added: OwnedEntry[], record: RecordV3): string[
     );
   }
   return lines;
-}
-
-/** One-line coverage summary without the roots list `formatCoverage` includes. */
-function describeCoverage(coverage: { completeness: string; partialReason?: string }): string {
-  switch (coverage.completeness) {
-    case "complete":
-      return "process-tree coverage complete";
-    case "partial":
-      return `process-tree coverage partial${coverage.partialReason === undefined ? "" : `: ${coverage.partialReason}`}`;
-    case "heuristic":
-      return `heuristic attribution, no process tree${coverage.partialReason === undefined ? "" : `: ${coverage.partialReason}`}`;
-    default:
-      return coverage.completeness;
-  }
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

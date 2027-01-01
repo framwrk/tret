@@ -128,10 +128,10 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
     }
 
     if (record.op === "rename") {
-      const fromCheck = await checkPaths([record.from], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
-      const toCheck = await checkPaths([record.to], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
-      const from = fromCheck.kind === "ok" ? fromCheck.paths[0] : undefined;
-      const to = toCheck.kind === "ok" ? toCheck.paths[0] : undefined;
+      const fromCheck = await checkPath(record.from, inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      const toCheck = await checkPath(record.to, inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      const from = fromCheck.kind === "ok" ? fromCheck.path : undefined;
+      const to = toCheck.kind === "ok" ? toCheck.path : undefined;
       if (!from && !to) {
         if ([fromCheck, toCheck].some(check => check.kind === "escaped" || check.kind === "unresolved"))
           note("rename endpoints could not be safely resolved inside the observe roots");
@@ -193,13 +193,13 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
     }
 
     if (record.op === "link") {
-      const fromCheck = await checkPaths([record.from], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
-      const toCheck = await checkPaths([record.to], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      const fromCheck = await checkPath(record.from, inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      const toCheck = await checkPath(record.to, inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
       if (fromCheck.kind !== "ok" || toCheck.kind !== "ok") continue;
-      const to = toCheck.paths[0]!;
+      const to = toCheck.path;
       // Only a link to an object created in this window becomes a creation. A link to an older
       // object shares its content with a name the install did not create, so it stays a coverage loss.
-      if (live.get(fromCheck.paths[0]!) !== "created" || live.get(to) === "existing" || baseline.state?.(to) !== "absent") continue;
+      if (live.get(fromCheck.path) !== "created" || live.get(to) === "existing" || baseline.state?.(to) !== "absent") continue;
       lastRemovals.delete(to);
       vacated.delete(to);
       live.set(to, "created");
@@ -207,7 +207,7 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
       continue;
     }
 
-    const check = await checkPaths([record.path], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+    const check = await checkPath(record.path, inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
     if (check.kind === "out-of-scope") continue;
     if (check.kind === "escaped") {
       note(`a traced path was dropped because it does not stay inside the observe roots: ${check.path}`);
@@ -217,7 +217,7 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
       note(`a traced parent could not be safely resolved: ${check.path}`);
       continue;
     }
-    const target = { ...record, path: check.paths[0]! };
+    const target = { ...record, path: check.path };
 
     if (target.op !== "unlink" && target.op !== "rmdir" && (target.op !== "open" || target.created || target.truncated)) {
       lastRemovals.delete(target.path);
@@ -341,9 +341,9 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
       }
       for (const path of descendants) {
         input.budget?.check();
-        const checked = await checkPaths([path], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+        const checked = await checkPath(path, inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
         if (checked.kind !== "ok") continue;
-        const target = checked.paths[0]!;
+        const target = checked.path;
         const before = baselineNode(baseline, target);
         const after = await sampledNode(inspector, target);
         if (before === undefined && after === null) continue;
@@ -376,9 +376,9 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
     const moves: { from: AbsolutePath; to: AbsolutePath; before?: NodeMetadata; after: NodeMetadata | null }[] = [];
     for (const source of [...sources].sort()) {
       input.budget?.check();
-      const checked = await checkPaths([to + source.slice(from.length)], inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
+      const checked = await checkPath(to + source.slice(from.length), inspector, activeRoots, resolvedRoots, resolved, excluded, outsideScope);
       if (checked.kind !== "ok") return undefined;
-      const destination = checked.paths[0]!;
+      const destination = checked.path;
       moves.push({
         from: source,
         to: destination,
@@ -400,7 +400,7 @@ export async function reconstruct(input: ReconstructInput): Promise<ReconstructR
 
 /** What the path check decided for one tracer record: record it, drop it silently, or report it. */
 type PathCheck =
-  | { kind: "ok"; paths: AbsolutePath[] }
+  | { kind: "ok"; path: AbsolutePath }
   /** Lexically outside every observe root: normal out-of-scope filtering, never reported. */
   | { kind: "out-of-scope" }
   | { kind: "unresolved"; path: AbsolutePath }
@@ -408,14 +408,14 @@ type PathCheck =
   | { kind: "escaped"; path: AbsolutePath };
 
 /**
- * Normalizes every path in a record and checks that the object it names really sits inside the
+ * Normalizes one traced path and checks that the object it names really sits inside the
  * observe roots. The parent directory is resolved through symlinks — the final component
  * deliberately is not followed, because removing a symlink inside the roots never touches its
  * target — and the remaining name is rejoined before the root check. That makes a `..` after a
  * symlinked component resolve the way the kernel resolved it, which a lexical prefix match cannot.
  */
-async function checkPaths(
-  paths: AbsolutePath[],
+async function checkPath(
+  raw: AbsolutePath,
   inspector: FsInspector,
   roots: AbsolutePath[],
   resolvedRoots: { root: AbsolutePath; resolved: AbsolutePath }[],
@@ -423,35 +423,28 @@ async function checkPaths(
   excluded: (path: string) => boolean,
   outsideScope: (path: string) => boolean,
 ): Promise<PathCheck> {
-  const normalizedPaths: AbsolutePath[] = [];
-  for (const raw of paths) {
-    const normalized = normalizeAbsolutePath(raw);
-    if (normalized === undefined || !inRoots(normalized, roots)) return { kind: "out-of-scope" };
-    if (!raw.split("/").includes("..") && outsideScope(normalized)) return { kind: "out-of-scope" };
-    // The observe-root node itself is an object even when its final component is a symlink.
-    if (raw === normalized && roots.includes(raw) && !excluded(raw)) {
-      normalizedPaths.push(raw);
-      continue;
-    }
-    let candidate: AbsolutePath | undefined;
-    try {
-      const parent = await resolveCached(inspector, dirname(raw), cache);
-      candidate = normalizeAbsolutePath(`${parent}/${basename(raw)}`);
-    } catch {
-      return { kind: "unresolved", path: raw };
-    }
-    if (candidate === undefined) return { kind: "unresolved", path: raw };
-    const alias = resolvedRoots.find(({ resolved }) => inRoots(candidate!, [resolved]));
-    if (!alias) return { kind: "escaped", path: raw };
-    if (excluded(candidate)) return { kind: "out-of-scope" };
-    // Preserve the baseline's root spelling (/var versus /private/var), but never the raw
-    // symlink/.. suffix: inspecting that lexical suffix could fingerprint an unrelated object.
-    const suffix = alias.resolved === "/" ? candidate : candidate.slice(alias.resolved.length);
-    const scoped = normalizeAbsolutePath(`${alias.root}/${suffix}`)!;
-    if (outsideScope(scoped) || excluded(scoped)) return { kind: "out-of-scope" };
-    normalizedPaths.push(scoped);
+  const normalized = normalizeAbsolutePath(raw);
+  if (normalized === undefined || !inRoots(normalized, roots)) return { kind: "out-of-scope" };
+  if (!raw.split("/").includes("..") && outsideScope(normalized)) return { kind: "out-of-scope" };
+  // The observe-root node itself is an object even when its final component is a symlink.
+  if (raw === normalized && roots.includes(raw) && !excluded(raw)) return { kind: "ok", path: raw };
+  let candidate: AbsolutePath | undefined;
+  try {
+    const parent = await resolveCached(inspector, dirname(raw), cache);
+    candidate = normalizeAbsolutePath(`${parent}/${basename(raw)}`);
+  } catch {
+    return { kind: "unresolved", path: raw };
   }
-  return { kind: "ok", paths: normalizedPaths };
+  if (candidate === undefined) return { kind: "unresolved", path: raw };
+  const alias = resolvedRoots.find(({ resolved }) => inRoots(candidate!, [resolved]));
+  if (!alias) return { kind: "escaped", path: raw };
+  if (excluded(candidate)) return { kind: "out-of-scope" };
+  // Preserve the baseline's root spelling (/var versus /private/var), but never the raw
+  // symlink/.. suffix: inspecting that lexical suffix could fingerprint an unrelated object.
+  const suffix = alias.resolved === "/" ? candidate : candidate.slice(alias.resolved.length);
+  const scoped = normalizeAbsolutePath(`${alias.root}/${suffix}`)!;
+  if (outsideScope(scoped) || excluded(scoped)) return { kind: "out-of-scope" };
+  return { kind: "ok", path: scoped };
 }
 
 /** Resolves a path once and memoizes by path; many tracer records share a parent directory. */

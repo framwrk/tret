@@ -1,11 +1,11 @@
-import { type JsonErrorDocument, emitJson, emitJsonError, isJsonMode, jsonErrorDocument } from "./json-output";
 import { describe, expect, test } from "bun:test";
+import { emitJson, emitJsonError, isJsonMode } from "./json-output";
 
 // JSON mode's invariant is that stdout carries exactly one JSON document and nothing else. These
-// tests capture stdout directly so they fail if a human line ever leaks there, and they pin the
-// stable error document automation reads. `jsonMode` is module-global and bun runs every test file
-// in one process, so this file never turns it on: leaving it enabled would silently reroute output
-// in later files. The enabled path is covered end to end by the command tests that pass `--json`.
+// tests capture stdout directly so they fail if a human line ever leaks there. `jsonMode` is
+// module-global and bun runs every test file in one process, so this file never turns it on:
+// leaving it enabled would silently reroute output in later files. The enabled path, including the
+// error document, is covered end to end by the command tests that pass `--json`.
 
 /** Runs `run` while capturing everything written to process.stdout. */
 function captureStdout(run: () => void): string {
@@ -39,13 +39,5 @@ describe("json-output", () => {
     expect(out.endsWith("\n")).toBe(true);
     // The document is valid JSON on its own, with no human text around it.
     expect(JSON.parse(out)).toEqual(value);
-  });
-
-  test("jsonErrorDocument builds the stable error shape", () => {
-    const document: JsonErrorDocument = jsonErrorDocument("inspect-not-found", "no tracked install matches nope");
-    expect(document).toEqual({
-      ok: false,
-      error: { code: "inspect-not-found", message: "no tracked install matches nope" },
-    });
   });
 });

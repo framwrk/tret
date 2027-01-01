@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { checkForUpdate, clearUpdateCheck } from "./updatecheck";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { hostArtifact } from "./artifacts";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -29,8 +28,7 @@ function useTestHome(): string {
 }
 
 function mockReleaseFetch(binaryContents: string): void {
-  const artifact = hostArtifact();
-  if (!artifact) throw new Error("test host is not a supported platform");
+  const binary = `tret-${process.platform}-${process.arch}`;
   const hasher = new Bun.CryptoHasher("sha256");
   hasher.update(binaryContents);
   const checksum = hasher.digest("hex");
@@ -42,7 +40,7 @@ function mockReleaseFetch(binaryContents: string): void {
     // published checksums.txt does. The archive line (with a deliberately wrong
     // hash) is present too: the check must pick the raw-binary entry, not the
     // archive that merely shares the artifact's prefix.
-    return new Response(`${checksum}  ${artifact.binary}\n${"0".repeat(64)}  ${artifact.archive}\n`);
+    return new Response(`${checksum}  ${binary}\n${"0".repeat(64)}  ${binary}.tar.gz\n`);
   }) as typeof fetch;
 }
 

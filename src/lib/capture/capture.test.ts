@@ -1,6 +1,6 @@
-import type { JournalEventInput, JournalEventType } from "./events";
 import { describe, expect, test } from "bun:test";
 import { FakeCaptureBackend } from "./fake";
+import type { JournalEventInput } from "./events";
 
 /** One of every event the journal must be able to express, in a plausible install order. */
 const EVENTS: JournalEventInput[] = [
@@ -30,13 +30,7 @@ const EVENTS: JournalEventInput[] = [
   { type: "rmdir", path: "/home/.mytool/cache", before: { kind: "directory" } },
 ];
 
-const EVENT_TYPES: JournalEventType[] = ["create", "write", "rename", "unlink", "chmod", "symlink", "mkdir", "rmdir"];
-
 describe("capture contract", () => {
-  test("the journal event union covers every required operation", () => {
-    expect(EVENTS.map((event) => event.type)).toEqual(EVENT_TYPES);
-  });
-
   test("the fake backend replays queued events in order with assigned sequence numbers", async () => {
     const backend = new FakeCaptureBackend({
       name: "fake-tracer",
@@ -51,7 +45,7 @@ describe("capture contract", () => {
     expect(journal.backend).toBe("fake-tracer");
     expect(journal.completeness).toBe("partial");
     expect(journal.partialReason).toBe("uid transition");
-    expect(journal.events.map((event) => event.type)).toEqual(EVENT_TYPES);
+    expect(journal.events.map((event) => event.type)).toEqual(EVENTS.map((event) => event.type));
     expect(journal.events.map((event) => event.seq)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     expect(journal.events.every((event) => typeof event.at === "number")).toBe(true);
     expect(backend.starts).toEqual([{ pid: 4242, privilege: "user", roots: ["/home/.mytool"] }]);

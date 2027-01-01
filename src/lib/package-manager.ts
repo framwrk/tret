@@ -112,13 +112,6 @@ export function managedPackageRemovalScope(pkg: ManagedPackage, home: AbsolutePa
   return join(root, "node_modules", pkg.package);
 }
 
-/** True when `path` is shared package-manager state that belongs to no single tool. */
-export function isManagedGlobalPath(path: AbsolutePath, pkg: ManagedPackage, home: AbsolutePath): boolean {
-  const root = managedGlobalRoot(pkg, home);
-  if (root === undefined) return false;
-  return path === root || path.startsWith(`${root}/`);
-}
-
 /**
  * Keeps only the entries a record may own from a managed package: its shared global root (the
  * manifest, lockfile, and `node_modules` tree every global install rewrites) is dropped, while the

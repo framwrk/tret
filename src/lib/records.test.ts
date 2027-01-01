@@ -1,20 +1,12 @@
 import {
   LEGACY_BACKEND,
-  LegacyRecordWriteError,
   RecordMigrationError,
   isV3Record,
   migrateRecordFileV2ToV3,
   migrateRecordV2ToV3,
-  saveRecord,
 } from "./records";
 import type { RecordV3, ToolRecord } from "../types";
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { FileStorage } from "./store";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-
-const HOME_BACKUP = process.env.HOME;
+import { describe, expect, test } from "bun:test";
 
 function record(name: string): ToolRecord {
   return {
@@ -28,31 +20,6 @@ function record(name: string): ToolRecord {
     edited: [],
   };
 }
-
-afterEach(() => {
-  process.env.HOME = HOME_BACKUP;
-});
-
-describe("legacy v2 writers are disabled", () => {
-  test("a legacy write after a v3 migration cannot downgrade or corrupt the file", async () => {
-    const home = mkdtempSync(join(tmpdir(), "tret-test-"));
-    process.env.HOME = home;
-    mkdirSync(join(home, ".tret"), { recursive: true });
-    writeFileSync(join(home, ".tret", "records.json"), JSON.stringify({ version: 2, records: [record("ripgrep")] }));
-
-    // Reading only interprets v2; the first write preserves its original then commits v3.
-    const storage = new FileStorage({ homeDir: home });
-    const loaded = await storage.loadRecords();
-    await storage.saveRecord(loaded[0]!);
-
-    expect(() => saveRecord(record("other"))).toThrow(LegacyRecordWriteError);
-
-    const raw = JSON.parse(readFileSync(join(home, ".tret", "records.json"), "utf8"));
-    expect(raw.version).toBe(4);
-    expect(raw.records).toHaveLength(1);
-    expect(await storage.loadRecords()).toHaveLength(1);
-  });
-});
 
 describe("v2 -> v3 migration", () => {
   test("maps added paths to legacy ownership and edited paths to non-restorable mutations", () => {

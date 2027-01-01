@@ -18,6 +18,11 @@ export function ttyOutput(): number | undefined {
   return ttyFd;
 }
 
+/** The message of a thrown value, whatever was thrown. */
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** Prints a message; with `devOnly` the message prints only when running from source, not a compiled binary. */
 export function log(message: string, devOnly = false): void {
   if (!devOnly || IS_DEV) {

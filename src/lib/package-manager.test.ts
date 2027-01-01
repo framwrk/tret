@@ -2,7 +2,6 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   describeManagedPackage,
   detectManagedPackage,
-  isManagedGlobalPath,
   managedGlobalRoot,
   managedPackageRemovalScope,
 } from "./package-manager";
@@ -91,16 +90,13 @@ describe("detectManagedPackage", () => {
 });
 
 describe("managed global state", () => {
-  test("locates the shared root and matches paths at or under it", () => {
+  test("locates the shared root and the package scope under it", () => {
     const home = testHome();
     const pkg = { manager: "bun", package: "@acme/tool" } as const;
     const root = join(home, ".bun", "install", "global");
 
     expect(managedGlobalRoot(pkg, home)).toBe(root);
     expect(managedPackageRemovalScope(pkg, home)).toBe(join(root, "node_modules", "@acme", "tool"));
-    expect(isManagedGlobalPath(root, pkg, home)).toBe(true);
-    expect(isManagedGlobalPath(join(root, "package.json"), pkg, home)).toBe(true);
-    expect(isManagedGlobalPath(join(home, ".bun", "bin", "acmetool"), pkg, home)).toBe(false);
   });
 
   test("prefers a recorded npm prefix over the home-relative default", () => {
@@ -109,9 +105,6 @@ describe("managed global state", () => {
     const pkg = { manager: "npm", package: "@acme/tool", globalRoot: root } as const;
 
     expect(managedGlobalRoot(pkg, home)).toBe(root);
-    expect(isManagedGlobalPath(join(root, "node_modules"), pkg, home)).toBe(true);
-    // The shim lives in the prefix's `bin`, not the shared `lib` tree, so it stays owned.
-    expect(isManagedGlobalPath(join(home, ".local", "bin", "acmetool"), pkg, home)).toBe(false);
   });
 });
 

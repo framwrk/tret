@@ -3,7 +3,7 @@ import { DEFAULT_BACKUP_POLICY, FileStorage, collectUnreferencedBlobs } from "..
 import { EXIT_BLOCKED, EXIT_ERROR, EXIT_USAGE } from "../constants";
 import { EffectInventoryError, prepareObservedRun, refusedBeforeExecution } from "../lib/observed-run";
 import { caseSensitiveForPaths, currentPlatform, installObservationRoots, processPrivilege } from "../lib/platform";
-import { confirm, extractUrl, fetchScript, log, readLine, validateUrl } from "../lib/utilities";
+import { confirm, errorMessage, extractUrl, fetchScript, log, readLine, validateUrl } from "../lib/utilities";
 import { delegatedRemovalBlocks, recordTarget } from "../lib/record-target";
 import { describeManagedInstall, detectManagedInstall, withoutManagedInstallPaths } from "../lib/managed-install";
 import { describeManagedPackage, detectManagedPackage, withoutManagedGlobalPaths } from "../lib/package-manager";
@@ -95,7 +95,7 @@ export async function install(
   try {
     records = await storage.loadRecords();
   } catch (error) {
-    fail("install-records", `could not read the install records: ${message(error)}`);
+    fail("install-records", `could not read the install records: ${errorMessage(error)}`);
   }
 
   // A tracked-tool update targets the record it already resolved; a plain install matches by URL.
@@ -216,7 +216,7 @@ export async function install(
     fail("install-executable", `install script added no executable command: ${url}`);
   }
 
-  const failureReason = observed.captureError !== undefined ? `capture failed after installer execution: ${message(observed.captureError)}` : missingExecutable ? "installer added no executable command" : undefined;
+  const failureReason = observed.captureError !== undefined ? `capture failed after installer execution: ${errorMessage(observed.captureError)}` : missingExecutable ? "installer added no executable command" : undefined;
   const failed = exitCode !== 0 || missingExecutable || observed.captureError !== undefined;
   // A global package-manager install keeps its executable as a bin shim into shared state; record
   // the layout so cleanup reports the unresolved scope instead of touching shared state.
@@ -415,8 +415,4 @@ async function removePrevious(
   if (result.status === "incomplete")
     fail("install-previous-incomplete", `previous install could not be fully removed and the replacement was not run; ${result.advice}`, EXIT_ERROR);
   return result.operation;
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

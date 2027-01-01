@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { MacosHeuristicCaptureBackend } from "./backend";
 import { join } from "node:path";
-import { macosHeuristicRoots } from "./scope";
 import { macosHomeRootBounds } from "./homeScope";
 import { normalizeJournal } from "../../journal/normalize";
 import { tmpdir } from "node:os";
@@ -19,7 +18,7 @@ describe("macOS home root scope (defect #3)", () => {
     expect(MACOS_PLATFORM.captureHomeRoot).toBe(true);
     expect(LINUX_PLATFORM.captureHomeRoot).toBe(true);
 
-    expect(macosHeuristicRoots({ home: "/Users/tester" })).toContain("/Users/tester");
+    expect(observationRoots(MACOS_PLATFORM, { home: "/Users/tester" })).toContain("/Users/tester");
     expect(observationRoots(LINUX_PLATFORM, { home: "/home/tester" })).toContain("/home/tester");
   });
 

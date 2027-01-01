@@ -51,9 +51,6 @@ export type TracerRecord =
       reason: string;
     };
 
-/** The operation discriminator of `TracerRecord`. */
-export type TracerOp = TracerRecord["op"];
-
 /** What a tracer produced: records in order plus any syscalls it saw but could not express. */
 export type TracerResult = {
   /** Tracer staging is excluded after kernel-aware endpoint resolution. */

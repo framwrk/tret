@@ -1,8 +1,8 @@
 import type { AbsolutePath, CaptureCompleteness } from "../../../types";
-import { type BeforeImage, discardStagedBeforeImages, privateCaptureRoot, readBackupContent, stageBackupContent } from "../content";
+import { type BeforeImage, discardStagedBeforeImages, hashBoundedContent, privateCaptureRoot, readBackupContent, stageBackupContent } from "../content";
 import type { CaptureBackend, CaptureSession, CaptureStartOptions } from "../backend";
 import type { Journal, JournalEvent, JournalEventInput } from "../events";
-import { diffScopedSnapshots, filesToHash, hashBytes, hashFile, scanScopedRoots, scopedPathKey } from "./scoped";
+import { diffScopedSnapshots, filesToHash, hashBytes, scanScopedRoots, scopedPathKey } from "./scoped";
 import { CaptureBudget } from "../budget";
 import type { ContentReadOptions } from "../content";
 import { MACOS_PLATFORM } from "../../platform";
@@ -61,7 +61,7 @@ export class MacosHeuristicCaptureBackend implements CaptureBackend {
     this.name = options.name ?? MACOS_HEURISTIC_BACKEND;
     this.caseSensitive = options.caseSensitive ?? MACOS_PLATFORM.case.defaultCaseSensitive;
     this.roots = options.roots;
-    this.hash = options.hash ?? hashFile;
+    this.hash = options.hash ?? hashBoundedContent;
     this.read = options.read;
     this.home = options.home ?? Bun.env.HOME;
   }

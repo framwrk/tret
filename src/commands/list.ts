@@ -1,9 +1,9 @@
 import type { AbsolutePath, CaptureCompleteness, RecordV3 } from "../types";
 import { emitJson, isJsonMode } from "../lib/json-output";
+import { errorMessage, info } from "../lib/utilities";
 import { FileStorage } from "../lib/store";
 import { existsSync } from "node:fs";
 import { fail } from "../lib/failure";
-import { info } from "../lib/utilities";
 
 /** Whether a record's tracked executable is still on disk, so `list` never advertises a stale path. */
 export type ListState = "installed" | "partial";
@@ -97,7 +97,7 @@ export async function list(): Promise<void> {
   try {
     records = await storage.loadRecords();
   } catch (error) {
-    fail("list-records", `could not read the install records: ${message(error)}`);
+    fail("list-records", `could not read the install records: ${errorMessage(error)}`);
   }
 
   if (isJsonMode()) {
@@ -113,8 +113,4 @@ export async function list(): Promise<void> {
   for (const line of formatList(records)) {
     info(line);
   }
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

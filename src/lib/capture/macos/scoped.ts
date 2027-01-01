@@ -1,11 +1,10 @@
 import { CaptureBudget, CaptureBudgetError } from "../budget";
 import { type Dir, type Stats, lstatSync, opendirSync, readlinkSync } from "node:fs";
 import type { FileMetadata, JournalEventInput } from "../events";
-import { hashBoundedContent, readBoundedContent } from "../content";
 import { newScanCoverage, scanPresence } from "../scan-coverage";
 import type { AbsolutePath } from "../../../types";
-import type { ContentReadOptions } from "../content";
 import type { ScanCoverage } from "../scan-coverage";
+import { errorMessage } from "../../utilities";
 
 /**
  * The scoped-snapshot engine behind the macOS heuristic fallback (D1). It is deliberately small and
@@ -127,7 +126,7 @@ function scanNode(
       coverage?.absentRoots.add(key);
     } else {
       coverage?.unknownPaths.add(key);
-      if (errors.length < 32) errors.push(`${path}: ${describe(error)}`);
+      if (errors.length < 32) errors.push(`${path}: ${errorMessage(error)}`);
     }
     return;
   }
@@ -156,7 +155,7 @@ function scanNode(
   } catch (error) {
     if (error instanceof CaptureBudgetError) throw error;
     coverage?.unknownPaths.add(key);
-    if (errors.length < 32) errors.push(`${path}: ${describe(error)}`);
+    if (errors.length < 32) errors.push(`${path}: ${errorMessage(error)}`);
   } finally {
     directory?.closeSync();
   }
@@ -208,19 +207,9 @@ export function filesToHash(before: ScopedSnapshot, after: ScopedSnapshot): Abso
   return paths.sort();
 }
 
-/** sha256 of a file's content, or undefined when it cannot be read. */
-export async function hashFile(path: AbsolutePath, options?: ContentReadOptions): Promise<string | undefined> {
-  return hashBoundedContent(path, options);
-}
-
 /** sha256 hex of `bytes`, the content address used for before-images and record hashes (D2). */
 export function hashBytes(bytes: Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-}
-
-/** Reads a whole file as bytes, or undefined when it cannot be read. Callers bound the size first. */
-export async function readFileBytes(path: AbsolutePath, options?: ContentReadOptions): Promise<Uint8Array | undefined> {
-  return readBoundedContent(path, options);
 }
 
 /**
@@ -348,8 +337,4 @@ function sortNodes(nodes: ScopedNode[]): ScopedNode[] {
 
 function comparePaths(a: AbsolutePath, b: AbsolutePath): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

@@ -1,10 +1,11 @@
 import { MemoryBaseline, RealFsInspector, captureBaseline } from "./linux/inspect";
 import { afterEach, expect, test } from "bun:test";
 import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { diffScopedSnapshots, readFileBytes } from "./macos/scoped";
 import { MacosHeuristicCaptureBackend } from "./macos/backend";
 import type { ScopedSnapshot } from "./macos/scoped";
+import { diffScopedSnapshots } from "./macos/scoped";
 import { join } from "node:path";
+import { readBoundedContent } from "./content";
 import { tmpdir } from "node:os";
 
 const roots: string[] = [];
@@ -38,7 +39,7 @@ test("a large created binary receives a streamed fingerprint beyond the old 64 M
 test("backup reads enforce an actual returned-byte limit", async () => {
   const file = join(fixture(), "config");
   writeFileSync(file, "a".repeat(64));
-  const bytes = await readFileBytes(file, { maxBytes: 16 });
+  const bytes = await readBoundedContent(file, { maxBytes: 16 });
   expect(bytes?.byteLength).toBeUndefined();
 });
 

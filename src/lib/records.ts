@@ -4,43 +4,11 @@ import { validCaptureResources } from "./capture/budget";
 import { validTraceObservations } from "./capture/trace-observations";
 
 // Historical v2/v3 validation and pure v2 -> v3 normalization. Production writes version 4
-// through FileStorage; records-v4.ts adds evidence/revision semantics. Legacy mutation APIs fail
-// instead of downgrading a current store or mixing record shapes.
+// through FileStorage; records-v4.ts adds evidence/revision semantics.
 //
 // Migration is a pure transformation: it reads no files and writes nothing. Callers persist the
 // result, so a malformed file throws instead of producing an empty one, and no entry is dropped or
 // given restore capability the v2 record never had.
-
-/** Raised when a retired pre-rewrite v2 writer is invoked; nothing may write v2 any more. */
-export class LegacyRecordWriteError extends Error {
-  constructor(name: string) {
-    super(`refusing to write the legacy v2 record for ${name}; tret persists current-version records only`);
-    this.name = "LegacyRecordWriteError";
-  }
-}
-
-/**
- * Disabled pre-rewrite v2 writer. It is kept (rather than deleted) so any forgotten caller fails
- * loudly instead of silently downgrading a migrated records file; `FileStorage.saveRecord` is the
- * only supported write path.
- */
-export function saveRecord(record: ToolRecord): never {
-  throw new LegacyRecordWriteError(record.name);
-}
-
-/** Disabled pre-rewrite v2 writer; removal by name is now `FileStorage.removeRecord(id)`. */
-export function removeRecord(name: string): never {
-  throw new LegacyRecordWriteError(name);
-}
-
-/** How a migrated v2 record should be interpreted where the v2 format stored no answer. */
-export type LegacyMigrationOptions = {
-  /**
-   * Case sensitivity to assume for migrated records. v2 shipped on macOS only, whose default is
-   * case-insensitive, so the default is `false`; callers that know the mount can override it (D10).
-   */
-  caseSensitive?: boolean;
-};
 
 /** Backend label stored on migrated records: evidence-free ownership from the v2 format. */
 export const LEGACY_BACKEND = "legacy-v2";
@@ -62,7 +30,7 @@ export class RecordMigrationError extends Error {
  * hashes and no before-image, so nothing migrated can be mistaken for restorable. `find` records
  * keep their source, URL, and script-hash semantics, and no path is lost.
  */
-export function migrateRecordV2ToV3(record: ToolRecord, options: LegacyMigrationOptions = {}): RecordV3 {
+export function migrateRecordV2ToV3(record: ToolRecord): RecordV3 {
   const owned: OwnedEntry[] = record.added.map((path) => ({ path, kind: "unknown" }));
   const mutated: MutatedEntry[] = record.edited.map((path) => ({ path }));
 
@@ -87,7 +55,8 @@ export function migrateRecordV2ToV3(record: ToolRecord, options: LegacyMigration
     },
     // v2 never ran an install as root, so "user" is a recorded fact rather than a guess (D8).
     privilege: "user",
-    caseSensitive: options.caseSensitive ?? false,
+    // v2 shipped on macOS only, whose default is case-insensitive (D10).
+    caseSensitive: false,
     owned,
     mutated,
     deleted: [],
@@ -100,7 +69,7 @@ export function migrateRecordV2ToV3(record: ToolRecord, options: LegacyMigration
  * `RecordMigrationError` listing every problem, which is how a failed migration avoids silently
  * erasing the user's records.
  */
-export function migrateRecordFileV2ToV3(value: unknown, options: LegacyMigrationOptions = {}): RecordFileV3 {
+export function migrateRecordFileV2ToV3(value: unknown): RecordFileV3 {
   if (!isObject(value)) {
     throw new RecordMigrationError("records file is not an object");
   }
@@ -121,7 +90,7 @@ export function migrateRecordFileV2ToV3(value: unknown, options: LegacyMigration
   const records: RecordV3[] = [];
   value.records.forEach((entry, index) => {
     try {
-      records.push(migrateRecordV2ToV3(validateV2Record(entry, index), options));
+      records.push(migrateRecordV2ToV3(validateV2Record(entry, index)));
     } catch (error) {
       if (error instanceof RecordMigrationError) {
         issues.push(...error.issues);

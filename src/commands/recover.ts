@@ -46,8 +46,7 @@ async function runRecovery(id: string | undefined, action: RecoveryAction, yes: 
     return;
   }
   if (id && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) fail("recover-not-found", `operation not found: ${id}`, EXIT_NOT_FOUND);
-  const operations = id ? [storage.operations.get(id)].filter((entry) => entry !== undefined) : storage.operations.list();
-  const selected = operations;
+  const selected = id ? [storage.operations.get(id)].filter((entry) => entry !== undefined) : storage.operations.list();
   if (id && !selected.length) fail("recover-not-found", `operation not found: ${id}`, EXIT_NOT_FOUND);
   if (action !== "inspect") {
     if (!yes && (isJsonMode() || !process.stdin.isTTY))
@@ -74,7 +73,7 @@ async function runRecovery(id: string | undefined, action: RecoveryAction, yes: 
   }
   const inventory = id ? [] : storage.operations.retention.inventory();
   const originals = inventory.flatMap(entry => { const id = originalId(entry.name); return id ? [{ id, bytes: entry.size, ...(entry.kind === "corrupt" ? { interruptedDiscard: true } : {}) }] : []; });
-  const unresolved = [...inventory.filter(entry => (entry.kind === "corrupt" || entry.kind === "staging") && !originalId(entry.name)), ...(id ? [] : storage.operations.unpublishedChunks(operations))].map(entry => ({ path: entry.path, kind: entry.kind, bytes: entry.size }));
+  const unresolved = [...inventory.filter(entry => (entry.kind === "corrupt" || entry.kind === "staging") && !originalId(entry.name)), ...(id ? [] : storage.operations.unpublishedChunks(selected))].map(entry => ({ path: entry.path, kind: entry.kind, bytes: entry.size }));
   if (isJsonMode()) emitJson({ ok: true, command: "recover", operations: selected.map(operationSummary), originals, unresolved, limits });
   else {
     for (const operation of selected) {

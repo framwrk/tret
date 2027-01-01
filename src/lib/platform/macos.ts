@@ -15,7 +15,6 @@ import { detectCaseBehavior } from "./case";
  */
 export const MACOS_PLATFORM: Platform = {
   id: "darwin",
-  label: "macOS",
   scopeRoots: ["/opt/homebrew/bin", "/usr/local/bin"],
   // Observe `$HOME` top level too (defect #3): the pre-rewrite snapshot read `$HOME` bounded by
   // `EXCLUDED_PATHS`, so an installer's top-level dotfiles/dot-directories were recorded. The scoped
@@ -98,18 +97,6 @@ export const MACOS_PLATFORM: Platform = {
     { shell: "bash", scope: "home", path: ".bash_profile", kind: "file" },
     { shell: "sh", scope: "home", path: ".profile", kind: "file" },
   ],
-  privilege: {
-    support: "supported",
-    defaultPrivilege: "user",
-    sudoAwareUninstall: true,
-    neverEscalate: true,
-  },
-  artifacts: {
-    binary: "tret",
-    archiveName: (arch) => `tret-darwin-${arch}.tar.gz`,
-    checksumFile: "checksums.txt",
-    hashCommand: "shasum -a 256",
-  },
   case: {
     defaultCaseSensitive: false,
     detect: detectCaseBehavior,

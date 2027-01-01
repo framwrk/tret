@@ -4,6 +4,7 @@ import type { BackupPolicy } from "./capture/normalize";
 import type { CaptureBudget } from "./capture/budget";
 import { CaptureBudgetError } from "./capture/budget";
 import type { Journal } from "./capture/events";
+import { errorMessage } from "./utilities";
 
 export const LIVE_CHECKPOINT_INTERVAL_MS = 1000;
 export const MAX_LIVE_CHECKPOINTS = 32;
@@ -75,7 +76,7 @@ export type BoundedSessionOptions<T> = {
 
 export class BeforeExecutionError extends Error {
   constructor(cause: unknown) {
-    super(`pre-execution persistence failed: ${message(cause)}`, { cause });
+    super(`pre-execution persistence failed: ${errorMessage(cause)}`, { cause });
     this.name = "BeforeExecutionError";
   }
 }
@@ -187,7 +188,7 @@ export async function runBoundedSession<T>(options: BoundedSessionOptions<T>): P
       ...prefix,
       backend: session.backend,
       completeness: "partial",
-      partialReason: [prefix?.partialReason, `capture failed to close: ${message(caught)}`].filter(Boolean).join("; "),
+      partialReason: [prefix?.partialReason, `capture failed to close: ${errorMessage(caught)}`].filter(Boolean).join("; "),
       events: prefix?.events ?? [],
     };
   }
@@ -214,11 +215,11 @@ export async function runBoundedSession<T>(options: BoundedSessionOptions<T>): P
   if (!journal.beforeImages && session.beforeImages?.size) journal.beforeImages = new Map(session.beforeImages);
   if (captureError !== undefined) {
     journal.completeness = "partial";
-    journal.partialReason = [...new Set([journal.partialReason, `capture checkpoint or close failed: ${message(captureError)}`].filter(Boolean))].join("; ");
+    journal.partialReason = [...new Set([journal.partialReason, `capture checkpoint or close failed: ${errorMessage(captureError)}`].filter(Boolean))].join("; ");
   }
   if (options.budget) {
     journal.resources = options.budget.report();
-    const losses = [...options.budget.losses, ...(budgetError ? [message(budgetError)] : [])];
+    const losses = [...options.budget.losses, ...(budgetError ? [errorMessage(budgetError)] : [])];
     if (losses.length) {
       if (journal.completeness === "complete") journal.completeness = "partial";
       journal.partialReason = [...new Set([journal.partialReason, ...losses.filter((loss) => !journal.partialReason?.includes(loss))].filter(Boolean))].join("; ");
@@ -259,7 +260,7 @@ export function buildCaptureSegment(input: {
 
 /** A one-line, human-readable summary of a session's observation window and coverage. */
 export function formatCoverage(coverage: SessionCoverage): string {
-  return `${coverage.backend}: ${describeCompleteness(coverage)}; window ${formatWindow(coverage.segment)}; ${coverage.events} events over ${coverage.roots.length} roots`;
+  return `${coverage.backend}: ${describeCoverage(coverage)}; window ${formatWindow(coverage.segment)}; ${coverage.events} events over ${coverage.roots.length} roots`;
 }
 
 /** Formats a known observation window with its duration; absent ends remain explicitly unknown. */
@@ -270,7 +271,8 @@ export function formatWindow(segment: CaptureSegment): string {
   return `${segment.startedAt} → ${endedAt} (${seconds.toFixed(1)}s)`;
 }
 
-function describeCompleteness(coverage: SessionCoverage): string {
+/** What a window could prove about the process tree, with the reason for any gap. */
+export function describeCoverage(coverage: { completeness: CaptureCompleteness; partialReason?: string }): string {
   switch (coverage.completeness) {
     case "complete":
       return "process-tree coverage complete";
@@ -279,8 +281,4 @@ function describeCompleteness(coverage: SessionCoverage): string {
     case "heuristic":
       return `heuristic attribution, no process tree${coverage.partialReason === undefined ? "" : `: ${coverage.partialReason}`}`;
   }
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

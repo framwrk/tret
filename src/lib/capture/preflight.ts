@@ -1,5 +1,5 @@
 import { LIVE_CHECKPOINT_INTERVAL_MS, MAX_LIVE_CHECKPOINTS } from "../session";
-import { confirm, log } from "../utilities";
+import { confirm, errorMessage, log } from "../utilities";
 import type { BackupPolicy } from "./normalize";
 import type { CaptureBackend } from "./backend";
 import { CaptureBudget } from "./budget";
@@ -37,7 +37,7 @@ export async function prepareCapture(options: {
       plan.budget.pause();
       plan.backend = options.fallback;
       plan.roots = heuristicFallbackRoots(options.roots);
-      reason = `preferred capture could not attach: ${message(error)}`;
+      reason = `preferred capture could not attach: ${errorMessage(error)}`;
       show(reason);
       await acceptWeaker();
     },
@@ -55,7 +55,7 @@ export async function prepareCapture(options: {
     try {
       await plan.backend.preflight?.(options.childLaunch);
     } catch (error) {
-      reason = `preferred capture is unavailable: ${message(error)}`;
+      reason = `preferred capture is unavailable: ${errorMessage(error)}`;
       plan.backend = options.fallback;
       plan.roots = heuristicFallbackRoots(options.roots);
     }
@@ -110,8 +110,4 @@ export async function prepareCapture(options: {
         "\theuristic/metadata observations cannot attribute background writers or capture every transient or same-stamp change",
       );
   }
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
